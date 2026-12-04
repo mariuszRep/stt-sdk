@@ -97,6 +97,15 @@ describe("cloud-models.json", () => {
       expect(covered.has(key), key).toBe(true);
     }
   });
+
+  it("is the review of 2026-12-03: each provider's newest model first, a deprecated one saying when it goes", () => {
+    expect(KNOWN_CLOUD_MODELS.catalogVersion).toBe("2026-12-03");
+    const first = (provider: string) => KNOWN_CLOUD_MODELS.models.find((m) => m.kind === "llm" && m.provider === provider)?.id;
+    expect(["openai", "anthropic", "gemini", "openrouter"].map(first)).toEqual(["gpt-6.2-astra", "claude-fable-5-2", "gemini-4-carbon", "openai/gpt-6.2-sol"]);
+    const ids = KNOWN_CLOUD_MODELS.models.map((m) => `${m.provider}:${m.id}`);
+    expect(ids).toEqual(expect.arrayContaining(["openai:gpt-6.2-sol", "openrouter:anthropic/claude-fable-5.2", "openrouter:google/gemini-4-neon"]));
+    expect(KNOWN_CLOUD_MODELS.models.find((m) => m.id === "gemini-4-argon")?.description).toMatch(/^Deprecated by Google; shuts down 2026-12-15/);
+  });
 });
 
 describe("speech-out models", () => {

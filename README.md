@@ -244,7 +244,7 @@ not supported); `SttServerProvider` uses it too.
 
 **Data**: `BUILTIN_PROVIDERS` (`data/providers.json`: Ollama and the cloud providers with endpoint, auth, quirks,
 timeouts, where to get a key) and `KNOWN_CLOUD_MODELS` (`data/cloud-models.json`: a short list per provider, with
-context windows and capability claims of ours as of 2026-10-30, to be refreshed as providers change; a provider that takes any model id accepts others
+context windows and capability claims of ours as of 2026-12-03, to be refreshed as providers change; a provider that takes any model id accepts others
 too). Providers: AI Ollama (local), OpenAI, Anthropic, Gemini, Groq, OpenRouter, and a template for custom
 OpenAI-compatible endpoints; speech OpenAI, Groq, Deepgram.
 
