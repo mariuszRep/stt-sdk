@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1
+
+Since 0.4.0.
+
+Added
+- Registry: the cloud model list as of 2026-12-03 (`catalogVersion` `"2026-12-03"`). New AI models: OpenAI
+  `gpt-6.2-astra` and `gpt-6.2-sol`, Anthropic `claude-fable-5-2`, Gemini `gemini-4-carbon`, and on OpenRouter
+  `openai/gpt-6.2-sol`, `anthropic/claude-fable-5.2` and `google/gemini-4-neon`. Each is listed ahead of the older models of its family.
+  No model is removed.
+
+Changed
+- Registry: Gemini 4 Argon's description says Google deprecated it: it shuts down 2026-12-15, after which its calls go
+  to Gemini 4 Carbon.
+
 ## 0.4.0
 
 Since 0.3.9.
