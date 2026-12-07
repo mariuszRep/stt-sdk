@@ -1,18 +1,22 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "2026-10-30",
+  "catalogVersion": "2026-12-03",
   "models": [
+    { "provider": "openai", "kind": "llm", "id": "gpt-6.2-astra", "name": "GPT-6.2 Astra", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
+    { "provider": "openai", "kind": "llm", "id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openai", "kind": "llm", "id": "gpt-6-astra", "name": "GPT-6 Astra", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openai", "kind": "llm", "id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openai", "kind": "llm", "id": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openai", "kind": "llm", "id": "gpt-6-luna", "name": "GPT-6 Luna", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
 
+    { "provider": "anthropic", "kind": "llm", "id": "claude-fable-5-2", "name": "Claude Fable 5.2", "tasks": ["vision"], "contextWindow": 1000000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "anthropic", "kind": "llm", "id": "claude-fable-5-1", "name": "Claude Fable 5.1", "tasks": ["vision"], "contextWindow": 1000000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "anthropic", "kind": "llm", "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "tasks": ["vision"], "contextWindow": 1000000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "anthropic", "kind": "llm", "id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "tasks": ["vision"], "contextWindow": 1000000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "anthropic", "kind": "llm", "id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "tasks": ["vision"], "contextWindow": 1000000, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
 
-    { "provider": "gemini", "kind": "llm", "id": "gemini-4-argon", "name": "Gemini 4 Argon", "tasks": ["vision"], "contextWindow": 1048576, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
+    { "provider": "gemini", "kind": "llm", "id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "tasks": ["vision"], "contextWindow": 1048576, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
+    { "provider": "gemini", "kind": "llm", "id": "gemini-4-argon", "name": "Gemini 4 Argon", "description": "Deprecated by Google; shuts down 2026-12-15, after which its calls go to Gemini 4 Carbon.", "tasks": ["vision"], "contextWindow": 1048576, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "gemini", "kind": "llm", "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "tasks": ["vision"], "contextWindow": 1048576, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "gemini", "kind": "llm", "id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash-Lite", "tasks": ["vision"], "contextWindow": 1048576, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
 
@@ -21,10 +25,13 @@
     { "provider": "groq", "kind": "llm", "id": "openai/gpt-oss-20b", "name": "GPT-OSS 20B", "contextWindow": 131072, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
     { "provider": "groq", "kind": "llm", "id": "openai/gpt-oss-120b", "name": "GPT-OSS 120B", "contextWindow": 131072, "claims": { "tools": true, "thinking": true, "jsonSchema": true, "systemRole": true, "textStreaming": true } },
 
+    { "provider": "openrouter", "kind": "llm", "id": "openai/gpt-6.2-sol", "name": "GPT-6.2 Sol", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "openai/gpt-6.1-terra", "name": "GPT-6.1 Terra", "tasks": ["vision"], "contextWindow": 1050000, "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
+    { "provider": "openrouter", "kind": "llm", "id": "anthropic/claude-fable-5.2", "name": "Claude Fable 5.2", "tasks": ["vision"], "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "anthropic/claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "tasks": ["vision"], "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "anthropic/claude-haiku-5.5", "name": "Claude Haiku 5.5", "tasks": ["vision"], "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "openrouter/free", "name": "Free Models Router", "claims": { "tools": false, "thinking": false, "systemRole": true, "textStreaming": true } },
+    { "provider": "openrouter", "kind": "llm", "id": "google/gemini-4-neon", "name": "Gemini 4 Neon", "tasks": ["vision"], "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "google/gemini-3.8-flash", "name": "Gemini 3.8 Flash", "tasks": ["vision"], "claims": { "tools": true, "thinking": true, "systemRole": true, "textStreaming": true } },
     { "provider": "openrouter", "kind": "llm", "id": "meta-llama/llama-3.3-70b-instruct", "name": "Llama 3.3 70B Instruct", "claims": { "tools": true, "thinking": false, "systemRole": true, "textStreaming": true } },
 
