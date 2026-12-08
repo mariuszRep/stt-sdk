@@ -114,3 +114,4 @@ Do not maintain separate roadmap/status documents unless explicitly requested.
 - Keep compatibility within a major; deprecate first, remove at the next major (LocalRuntimeProvider family goes at 1.0).
 - Every release gets a CHANGELOG entry (Added / Changed / Breaking / Fixed / Deprecated).
 - npm publishing needs GitHub Actions: ask the owner before releasing.
+- Prefer OpenAI field names for any new field.
