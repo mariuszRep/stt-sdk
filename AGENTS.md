@@ -30,7 +30,7 @@ Confirm state before any cross-repo work: `../scripts/check-worktrees.sh`
 
 ## Read Order
 
-1. This repository's `VISION.md` and `CONVENTIONS.md`
+1. The vision in `.project/visions/` (via the workspace-graph MCP) and the working rules at the end of this file
 2. `AGENTS.md` (this file)
 3. Relevant `.projectflows/goals/<status>/<goal-slug>/GOAL.md`
 4. Relevant source files
@@ -103,6 +103,14 @@ tag the tested SHA ───────────▶ release.yml verifies/dow
 
 ## Documentation Rule
 
-Durable product or technical direction belongs in `VISION.md` / `CONVENTIONS.md`.
+Durable product direction belongs in the vision in `.project/visions/`; ways of working belong in this file.
 Executable work belongs in `.projectflows/goals/<status>/<goal-slug>/GOAL.md`.
 Do not maintain separate roadmap/status documents unless explicitly requested.
+
+## Working rules
+
+- Every adapter maps to the one common contract; no provider-specific types leak to apps.
+- No hardware detection, installation, download, or process supervision code.
+- Keep compatibility within a major; deprecate first, remove at the next major (LocalRuntimeProvider family goes at 1.0).
+- Every release gets a CHANGELOG entry (Added / Changed / Breaking / Fixed / Deprecated).
+- npm publishing needs GitHub Actions: ask the owner before releasing.
