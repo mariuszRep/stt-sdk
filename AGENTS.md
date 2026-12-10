@@ -26,7 +26,7 @@ this repo's history.
 
 Ignore these stale local branches, they are not part of the flow:
 `feat/bootstrap-sdk-and-provider-contract`
-Confirm state before any cross-repo work: `../scripts/check-worktrees.sh`
+Confirm state before any cross-repo work: `../whisper-vibes/scripts/vt/check-worktrees.sh`
 
 ## Read Order
 

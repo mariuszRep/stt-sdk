@@ -8,6 +8,6 @@ coverage/
 .env.*
 !.env.example
 
-# Root mini CLI (scripts/uat.mjs) — local candidate downloads + state
+# vt mini CLI (whisper-vibes scripts/vt/uat.mjs) — local candidate downloads + state
 candidate-download/
 .last-candidate.json
