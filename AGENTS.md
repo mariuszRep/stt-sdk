@@ -3,40 +3,28 @@
 This repo owns `@open-vibe-ai/stt-sdk`: the normalized provider-communication client
 contract (TypeScript, published to npm).
 
-## Which checkout am I in?
+## Where this repo sits
 
-This repo exists TWICE on disk, as two git worktrees sharing one object database:
-
-```
-Projects/stt-sdk              standalone clone      branch: main
-Projects/voice-typer/stt-sdk  linked worktree       branch: voice-typer-windows   ← dev happens here
-```
+`Projects/stt-sdk`, beside `Projects/stanzo` (the workspace: shared docs, skills and rules),
+`stt-server` and `whisper-vibes`.
 
 `voice-typer-windows` is the integration branch in ALL THREE repos — same name in
 stt-sdk, stt-server and whisper-vibes. There is no per-repo variant such as
 "stt-sdk-windows"; if you are looking for one, it does not exist.
 
-Decide from your working path, never from which branch looks newer or has more commits:
-  path contains /voice-typer/  → use this worktree, on the branch already checked out
-  path does NOT                → use this clone's own `main`
-
-The two are normally on DIFFERENT commits. Committing to the wrong one makes the work
-invisible to the other and is expensive to reconcile — see the 2026-08-30 incident in
-this repo's history.
-
 Ignore these stale local branches, they are not part of the flow:
 `feat/bootstrap-sdk-and-provider-contract`
-Confirm state before any cross-repo work: `../scripts/check-worktrees.sh`
+Confirm state before any cross-repo work: `../whisper-vibes/scripts/vt/check-worktrees.sh`
 
 ## Read Order
 
-1. This repository's `VISION.md` and `CONVENTIONS.md`
+1. The vision in `.project/visions/` (via the workspace-graph MCP) and the working rules at the end of this file
 2. `AGENTS.md` (this file)
 3. Relevant `.projectflows/goals/<status>/<goal-slug>/GOAL.md`
 4. Relevant source files
 
-The workspace root's `../AGENTS.md` matters only when a change spans repos (e.g. a gitlink
-bump or the cross-repo train) — everything below is self-contained for this repo.
+The workspace's `../stanzo/AGENTS.md` matters only when a change spans repos (e.g. the
+cross-repo train) — everything below is self-contained for this repo.
 
 ## Boundaries
 
@@ -87,7 +75,7 @@ tag the tested SHA ───────────▶ release.yml verifies/dow
 ```
 
 1. Push to `voice-typer-windows`, test locally, then `npm run vt -- sdk uat` from
-   `voice-typer/` root when you want the cloud environment to confirm it too — `ci.yml`
+   `../whisper-vibes` when you want the cloud environment to confirm it too — `ci.yml`
    doesn't run on its own. No version-ahead check blocks a push/merge; it's fine to
    build/test the same version repeatedly.
 2. Merge the PR to `main`.
@@ -103,6 +91,15 @@ tag the tested SHA ───────────▶ release.yml verifies/dow
 
 ## Documentation Rule
 
-Durable product or technical direction belongs in `VISION.md` / `CONVENTIONS.md`.
+Durable product direction belongs in the vision in `.project/visions/`; ways of working belong in this file.
 Executable work belongs in `.projectflows/goals/<status>/<goal-slug>/GOAL.md`.
 Do not maintain separate roadmap/status documents unless explicitly requested.
+
+## Working rules
+
+- Every adapter maps to the one common contract; no provider-specific types leak to apps.
+- No hardware detection, installation, download, or process supervision code.
+- Keep compatibility within a major; deprecate first, remove at the next major (LocalRuntimeProvider family goes at 1.0).
+- Every release gets a CHANGELOG entry (Added / Changed / Breaking / Fixed / Deprecated).
+- npm publishing needs GitHub Actions: ask the owner before releasing.
+- Prefer OpenAI field names for any new field.
