@@ -8,9 +8,8 @@ contract (TypeScript, published to npm).
 `Projects/stt-sdk`, beside `Projects/stanzo` (the workspace: shared docs, skills and rules),
 `stt-server` and `whisper-vibes`.
 
-`voice-typer-windows` is the integration branch in ALL THREE repos — same name in
-stt-sdk, stt-server and whisper-vibes. There is no per-repo variant such as
-"stt-sdk-windows"; if you are looking for one, it does not exist.
+`main` is production in stt-sdk, stt-server and whisper-vibes. Each goal is developed on its
+own `feature/<goal-name>` branch from `main` and merged by pull request.
 
 Ignore these stale local branches, they are not part of the flow:
 `feat/bootstrap-sdk-and-provider-contract`
@@ -65,8 +64,7 @@ publishes unchanged, storing it in a private draft GitHub Release rather than qu
 Actions artifact storage. It has no npm OIDC permission, so it cannot publish to npm.
 
 ```
-push to voice-typer-windows ──▶ a draft PR titled "vX.Y.Z" stays open (ensure-pr.yml
-                                opens one if none exists) — build/test happens locally
+feature/<goal-name> ──────────▶ a pull request to main — build/test happens locally
                                 first (Verify Commands above); ci.yml is dispatch-only,
                                 it's also the on-demand cloud check: npm run vt -- sdk uat
 merge PR ─────────────────────▶ main is now releasable; nothing runs automatically
@@ -74,18 +72,18 @@ tag the tested SHA ───────────▶ release.yml verifies/dow
                                 that exact package via OIDC, then creates the GitHub release
 ```
 
-1. Push to `voice-typer-windows`, test locally, then `npm run vt -- sdk uat` from
-   `../whisper-vibes` when you want the cloud environment to confirm it too — `ci.yml`
+1. Test the feature branch locally and merge its PR to `main`.
+2. On `main`, run `npm run vt -- sdk uat` from `../whisper-vibes` when you want the cloud
+   environment to confirm it too — `ci.yml`
    doesn't run on its own. No version-ahead check blocks a push/merge; it's fine to
    build/test the same version repeatedly.
-2. Merge the PR to `main`.
 3. On an explicit release instruction only:
    `git tag vX.Y.Z <tested-sha>` → `git push origin vX.Y.Z`.
    `release.yml` downloads and checksum-verifies the package from the successful UAT run;
    it does not repack. `npm publish` itself refuses to
    publish over an already-published version, so the real safety net is at this step, not
    earlier ones. Right after, it auto-bumps the next patch version back onto
-   `voice-typer-windows` — rarely something to do by hand.
+   `main` — rarely something to do by hand.
 4. Rollback: `npm deprecate` the bad version, or run a new UAT and tag a new version on a
    known-good commit.
 
