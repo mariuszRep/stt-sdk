@@ -12,7 +12,7 @@ export const MODEL_ENTRY_SCHEMA_VERSION = 1;
 /**
  * The primary kind of a model: the one part of its reference (`kind/provider/id`). A model that does several things
  * has several `tasks` but one kind (a vision-capable chat model is `llm`; its `tasks` say it also reads pictures).
- * `tts` is speech out (cloud only so far: OpenRouter's text-to-speech models); `embedding` is reserved: nothing serves it yet.
+ * `tts` is speech out (cloud only so far: OpenRouter's text-to-speech models); `embedding` is a text embedding model (Ollama's, stt-server's `/v1/embeddings`).
  */
 export const MODEL_KINDS = ["speech", "llm", "speaker", "vad", "denoise", "tts", "embedding"] as const;
 export type ModelKind = (typeof MODEL_KINDS)[number];

@@ -40,6 +40,8 @@ export type {
   SpeakerEmbeddingOptions,
   SpeakerEmbeddingResult,
   SpeakerSegment,
+  TextEmbeddingOptions,
+  TextEmbeddingResult,
   TranscriptionSegment,
   TranscriptionResult,
   SessionState,
