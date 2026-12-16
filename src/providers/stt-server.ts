@@ -17,6 +17,8 @@ import type {
   StreamSession,
   SubtitleFormat,
   SubtitleRequest,
+  TextEmbeddingOptions,
+  TextEmbeddingResult,
   TranscriptionResult,
 } from "../types";
 import type { CapabilityMatrix } from "../registry/capabilities";
@@ -95,6 +97,13 @@ interface ServerSpeakerEmbeddingResponse {
   dim: number;
   duration: number;
   segments: Array<{ start: number; end: number; embedding: string | number[] | null }>;
+}
+
+interface ServerTextEmbeddingResponse {
+  object?: string;
+  model: string;
+  data: Array<{ object?: string; index: number; embedding: string | number[] }>;
+  usage?: { prompt_tokens?: number; total_tokens?: number };
 }
 
 interface ServerSpeechDetectionResponse {
@@ -580,6 +589,52 @@ export class SttServerProvider implements SttProvider {
         end,
         embedding: typeof embedding === "string" ? decodeFloat32(embedding) : embedding,
       })),
+    };
+  }
+
+  /**
+   * Text embeddings (`POST /v1/embeddings`, OpenAI's shape): one unit-length vector per input, in order, from an
+   * installed embedding model of the server. The server loads the model on first use and keeps it for
+   * `options.keepAlive`. It adds no task prefix: nomic-embed-text expects each input to start with its task
+   * (`"search_query: "`, `"search_document: "`). Server errors surface as a {@link ServerError} with the server's code
+   * (`model_not_embedding` for a model of another kind, `context_length_exceeded`, ...); an stt-server older than this
+   * endpoint answers 404.
+   */
+  async embed(input: string | readonly string[], options: TextEmbeddingOptions): Promise<TextEmbeddingResult> {
+    if (!options?.model) throw new TypeError("embed() needs options.model.");
+    const inputs = typeof input === "string" ? [input] : [...input];
+    if (inputs.length === 0) throw new TypeError("embed() needs at least one input.");
+    await this.ensureVersion();
+    const request: Record<string, unknown> = {
+      model: options.model,
+      input: typeof input === "string" ? input : inputs,
+      // Base64 of the f32 bytes is a third of the size of the JSON numbers.
+      encoding_format: "base64",
+    };
+    if (options.dimensions !== undefined) request.dimensions = options.dimensions;
+    if (options.keepAlive !== undefined) request.keep_alive = options.keepAlive;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/v1/embeddings`, {
+        method: "POST",
+        headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+        signal: options.signal,
+      });
+    } catch (err) {
+      throw new ConnectionError("Failed to reach stt-server /v1/embeddings.", { cause: err });
+    }
+    if (!res.ok) throw await this.toServerError(res);
+    const body = (await res.json()) as ServerTextEmbeddingResponse;
+    const embeddings = [...body.data]
+      .sort((a, b) => a.index - b.index)
+      .map(({ embedding }) => (typeof embedding === "string" ? decodeFloat32(embedding) : embedding));
+    const promptTokens = body.usage?.prompt_tokens ?? 0;
+    return {
+      model: body.model,
+      embeddings,
+      dim: embeddings[0]?.length ?? 0,
+      usage: { promptTokens, totalTokens: body.usage?.total_tokens ?? promptTokens },
     };
   }
 

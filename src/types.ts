@@ -324,6 +324,32 @@ export interface SpeakerEmbeddingResult {
   segments: SpeakerSegment[];
 }
 
+// ── Text embeddings ──────────────────────────────────────────────────────
+
+/** Settings for {@link SttServerProvider.embed}. */
+export interface TextEmbeddingOptions {
+  /** An installed embedding model of the server (role `embeddings`), e.g. `nomic-embed-text-v1.5`. */
+  model: string;
+  /**
+   * How long the model stays loaded after this request (Ollama's `keep_alive`): `"5m"`, `"30m"`, `"forever"`, a number
+   * of seconds, or `0` to unload it as soon as the request ends. Left out, the model keeps the keep-alive it has.
+   */
+  keepAlive?: string | number;
+  /** Shorter vectors from a Matryoshka model (nomic v1.5: 512, 256, 128 or 64); renormalised by the server. */
+  dimensions?: number;
+  signal?: AbortSignal;
+}
+
+export interface TextEmbeddingResult {
+  /** The model that made the vectors. Vectors of different models never compare. */
+  model: string;
+  /** One unit-length vector per input, in input order. */
+  embeddings: number[][];
+  /** Length of every vector. */
+  dim: number;
+  usage: { promptTokens: number; totalTokens: number };
+}
+
 // ── Diarization ──────────────────────────────────────────────────────────
 
 /** A voice the caller already has a profile for, given as an embedding from `embedSpeakers`. */

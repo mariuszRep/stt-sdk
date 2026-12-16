@@ -1100,3 +1100,117 @@ describe("SttServerProvider — diarize", () => {
     await expect(provider.diarize(new Uint8Array([1]))).rejects.toBeInstanceOf(ConnectionError);
   });
 });
+
+describe("SttServerProvider — embed", () => {
+  const encode = (values: number[]) => Buffer.from(new Float32Array(values).buffer).toString("base64");
+  const response = (vectors: number[][], model = "nomic-embed-text-v1.5") => ({
+    object: "list",
+    model,
+    data: vectors.map((vector, index) => ({ object: "embedding", index, embedding: encode(vector) })),
+    usage: { prompt_tokens: 7, total_tokens: 7 },
+  });
+
+  it("posts a list of strings in OpenAI's shape with keep_alive and decodes the vectors in order", async () => {
+    const captures: Capture[] = [];
+    const body = response([
+      [0.6, 0.8],
+      [1, 0],
+    ]);
+    // Out of order on the wire: the result follows `index`.
+    body.data.reverse();
+    const provider = makeProvider(
+      { "/health": () => jsonResponse(HEALTH_OK), "/v1/embeddings": () => jsonResponse(body) },
+      captures,
+    );
+
+    const result = await provider.embed(["search_document: a", "search_document: b"], {
+      model: "nomic-embed-text-v1.5",
+      keepAlive: "10m",
+      dimensions: 2,
+    });
+
+    expect(result.model).toBe("nomic-embed-text-v1.5");
+    expect(result.dim).toBe(2);
+    expect(result.embeddings).toHaveLength(2);
+    expect(result.embeddings[0]![0]).toBeCloseTo(0.6);
+    expect(result.embeddings[0]![1]).toBeCloseTo(0.8);
+    expect(result.embeddings[1]).toEqual([1, 0]);
+    expect(result.usage).toEqual({ promptTokens: 7, totalTokens: 7 });
+    const call = captures.find((c) => c.url.endsWith("/v1/embeddings"))!;
+    expect(call.init!.method).toBe("POST");
+    const headers = call.init!.headers as Record<string, string>;
+    expect(headers.Authorization).toBe("Bearer test-token");
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(JSON.parse(call.init!.body as string)).toEqual({
+      model: "nomic-embed-text-v1.5",
+      input: ["search_document: a", "search_document: b"],
+      encoding_format: "base64",
+      dimensions: 2,
+      keep_alive: "10m",
+    });
+    // No model list is needed.
+    expect(captures.some((c) => c.url.endsWith("/v1/models"))).toBe(false);
+  });
+
+  it("sends one string as a string and accepts float arrays too", async () => {
+    const captures: Capture[] = [];
+    const provider = makeProvider(
+      {
+        "/health": () => jsonResponse(HEALTH_OK),
+        "/v1/embeddings": () =>
+          jsonResponse({ object: "list", model: "m", data: [{ object: "embedding", index: 0, embedding: [0, 1] }] }),
+      },
+      captures,
+    );
+    const result = await provider.embed("search_query: hello", { model: "m", keepAlive: 0 });
+    expect(result.embeddings).toEqual([[0, 1]]);
+    expect(result.usage).toEqual({ promptTokens: 0, totalTokens: 0 });
+    const sent = JSON.parse(captures.find((c) => c.url.endsWith("/v1/embeddings"))!.init!.body as string);
+    expect(sent.input).toBe("search_query: hello");
+    expect(sent.keep_alive).toBe(0);
+    expect(sent).not.toHaveProperty("dimensions");
+  });
+
+  it("surfaces the server's error code, a missing model, and an unreachable server", async () => {
+    const provider = makeProvider({
+      "/health": () => jsonResponse(HEALTH_OK),
+      "/v1/embeddings": () =>
+        jsonResponse(
+          {
+            error: {
+              code: "model_not_embedding",
+              message: "The model 'qwen3-0.6b' is not an embedding model",
+              type: "invalid_request_error",
+              param: "model",
+            },
+          },
+          400,
+        ),
+    });
+    const error = await provider.embed("x", { model: "qwen3-0.6b" }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ServerError);
+    expect((error as ServerError).code).toBe("model_not_embedding");
+    expect((error as ServerError).status).toBe(400);
+
+    const missing = makeProvider({
+      "/health": () => jsonResponse(HEALTH_OK),
+      "/v1/embeddings": () => jsonResponse({ error: { code: "model_not_installed", message: "no" } }, 404),
+    });
+    await expect(missing.embed("x", { model: "nomic-embed-text-v1.5" })).rejects.toBeInstanceOf(
+      ModelNotInstalledError,
+    );
+
+    const down = new SttServerProvider({
+      baseUrl: "http://127.0.0.1:54321",
+      token: "t",
+      fetchImpl: vi.fn(async (input: FetchInput) => {
+        if (String(input).endsWith("/health")) return jsonResponse(HEALTH_OK);
+        throw new TypeError("fetch failed");
+      }) as unknown as typeof fetch,
+    });
+    await expect(down.embed("x", { model: "m" })).rejects.toBeInstanceOf(ConnectionError);
+
+    await expect(provider.embed([], { model: "m" })).rejects.toBeInstanceOf(TypeError);
+    await expect(provider.embed("x", { model: "" })).rejects.toBeInstanceOf(TypeError);
+  });
+});

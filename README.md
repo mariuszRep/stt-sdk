@@ -121,6 +121,21 @@ await provider.diarize(file, { knownSpeakers: [{ name: "Ann", embedding: annProf
 await provider.diarize(file, { knownSpeakers: [{ name: "Ann", audio: annClip }] }); // a WAV clip of Ann
 ```
 
+Text embeddings (`POST /v1/embeddings`, OpenAI's shape) from an embedding model installed on the server, such as
+`nomic-embed-text-v1.5`. One unit-length vector per input, in order, so a dot product is the cosine similarity. The
+server loads the model on first use and keeps it for `keepAlive` (Ollama's values; `0` unloads it after the request).
+It adds no task prefix: nomic-embed-text expects each input to start with `search_query: ` or `search_document: `.
+`dimensions` shortens the vectors of a Matryoshka model (nomic v1.5: 512, 256, 128, 64). A model of another kind is a
+`ServerError` with code `model_not_embedding`:
+
+```ts
+const { embeddings, dim, usage } = await provider.embed(
+  ["search_document: The cat sat on the mat.", "search_query: where did the cat sit?"],
+  { model: "nomic-embed-text-v1.5", keepAlive: "10m" },
+);
+const alike = cosineSimilarity(embeddings[0], embeddings[1]);
+```
+
 A model's `capabilities.translationTargets` lists the languages it translates into; a translating model that does
 not report a list translates into English only. `translate()` and `createStream({ targetLanguage })` reject with
 `UnsupportedCapabilityError` for a target the model does not offer.
@@ -188,7 +203,7 @@ const provider = createProvider(descriptor);
 | `WhisperCppProvider` | seam (typed, not implemented) | — |
 | `OpenAIProvider` | implemented (batch-only, your own key) | HTTP batch (`POST https://api.openai.com/v1/audio/transcriptions`) |
 | `GroqProvider` | implemented (batch-only, your own key) | HTTP batch (`POST https://api.groq.com/openai/v1/audio/transcriptions`) |
-| `SttServerProvider` | implemented | HTTP batch (`POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `GET /v1/models`, `GET /health`), offline speech detection (`detectSpeech()`, `POST /v1/audio/vad`), speaker embeddings (`embedSpeakers()`, `POST /v1/audio/embeddings`, with `cosineSimilarity`/`matchSpeaker`/`clusterSpeakers`), diarization (`diarize()`, `POST /v1/audio/diarize`) and live `WS /v1/realtime?intent=transcription` (`createStream()`) |
+| `SttServerProvider` | implemented | HTTP batch (`POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `GET /v1/models`, `GET /health`), offline speech detection (`detectSpeech()`, `POST /v1/audio/vad`), speaker embeddings (`embedSpeakers()`, `POST /v1/audio/embeddings`, with `cosineSimilarity`/`matchSpeaker`/`clusterSpeakers`), diarization (`diarize()`, `POST /v1/audio/diarize`), text embeddings (`embed()`, `POST /v1/embeddings`) and live `WS /v1/realtime?intent=transcription` (`createStream()`) |
 
 Seam adapters are named public entry points. Constructing them succeeds and reports
 provider info; `transcribe`/`createStream`/`listModels` throw
