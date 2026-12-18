@@ -1,8 +1,17 @@
+//! The models: one service's live list ([`Client::models`]) and the one list of every model
+//! picked ([`Catalog`]).
+
+mod catalog;
+
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+
+pub use catalog::Catalog;
 
 use crate::client::{segment, Client};
-use crate::{KeepAlive, Result};
+use crate::cloud::{anthropic, deepgram, openai};
+use crate::{KeepAlive, Provider, Result, Task};
 
 /// What a model is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,15 +23,21 @@ pub enum ModelKind {
     Language,
     /// Text or audio embeddings.
     Embedding,
+    /// Text to speech: read-aloud.
+    Voice,
     /// A kind this SDK does not know yet.
     #[serde(other)]
     Other,
 }
 
-/// One callable model on the server (`GET /v1/models`).
+/// One callable model in the OpenAI shape: STT Server's or a cloud provider's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
+    /// Who serves the model: `local` for STT Server, a cloud provider's id (`openai`, ...) for
+    /// a provider's ([`Model::provider`]).
+    #[serde(default)]
+    pub owned_by: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     /// What the model is for; `None` on a server that does not say.
@@ -46,6 +61,22 @@ pub struct Model {
 }
 
 impl Model {
+    /// A cloud provider's model, served by `provider`.
+    pub(crate) fn cloud(provider: Provider, id: &str, kind: ModelKind) -> Model {
+        Model {
+            id: id.to_owned(),
+            owned_by: Some(provider.id().to_owned()),
+            name: None,
+            kind: Some(kind),
+            default: false,
+            capabilities: json!({}),
+            languages: Vec::new(),
+            language_detect: false,
+            context_length: None,
+            extra: Map::from_iter([("object".to_owned(), json!("model"))]),
+        }
+    }
+
     /// True when the capability `name` is reported `supported`.
     pub fn can(&self, name: &str) -> bool {
         match &self.capabilities[name] {
@@ -54,7 +85,40 @@ impl Model {
             _ => false,
         }
     }
+
+    /// The cloud provider that serves the model; `None` for STT Server's.
+    pub fn provider(&self) -> Option<Provider> {
+        self.owned_by.as_deref().and_then(Provider::from_id)
+    }
+
+    /// What the model can do through this SDK: a language model chats, a voice reads aloud, a
+    /// speech model transcribes a file, translates when it can `translation` and transcribes
+    /// live when it can `streaming`.
+    pub fn tasks(&self) -> Vec<Task> {
+        match self.kind {
+            Some(ModelKind::Language) => vec![Task::Chat],
+            Some(ModelKind::Voice) => vec![Task::Speech],
+            Some(ModelKind::Speech) => [
+                (Task::Transcription, true),
+                (Task::Translation, self.can("translation")),
+                (Task::Live, self.can("streaming")),
+            ]
+            .into_iter()
+            .filter_map(|(task, yes)| yes.then_some(task))
+            .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
+
+/// The capability matrix of a cloud speech model: whether it translates and transcribes live.
+pub(crate) fn speech_capabilities(translation: bool, streaming: bool) -> Value {
+    let status = |yes: bool| json!({ "status": if yes { "supported" } else { "unsupported" } });
+    json!({ "translation": status(translation), "streaming": status(streaming) })
+}
+
+/// Every service lists its models here.
+pub(crate) const MODELS: &str = "/v1/models";
 
 #[derive(Deserialize)]
 struct List<T> {
@@ -99,9 +163,19 @@ pub struct LoadedModels {
 }
 
 impl Client {
-    /// Every callable model, of every kind.
+    /// Every callable model, of every kind: STT Server's, or the cloud provider's live list
+    /// with what each model is for (the list to pick from when a provider is added; see
+    /// [`Catalog`]).
     pub async fn models(&self) -> Result<Vec<Model>> {
-        Ok(self.get::<List<Model>>("/v1/models").await?.data)
+        let Some(provider) = self.provider() else {
+            return Ok(self.get::<List<Model>>(MODELS).await?.data);
+        };
+        let request = self.call(Method::GET, MODELS)?;
+        Ok(match provider {
+            Provider::OpenAi | Provider::Groq => openai::models(provider, &self.json(request).await?),
+            Provider::Anthropic => anthropic::models(&self.json(request.query(&[("limit", "1000")])).await?),
+            Provider::Deepgram => deepgram::models(&self.json(request).await?),
+        })
     }
 
     /// One model by id.

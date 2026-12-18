@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::ApiKey;
 
 /// A cloud provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[serde(rename = "openai")]
@@ -135,7 +135,7 @@ impl Provider {
     /// A cheap call that answers only to a valid key: how a key is checked when it is added.
     pub(crate) fn key_check_path(self) -> &'static str {
         match self {
-            Provider::OpenAi | Provider::Groq | Provider::Anthropic => "/v1/models",
+            Provider::OpenAi | Provider::Groq | Provider::Anthropic => crate::models::MODELS,
             Provider::Deepgram => "/v1/projects",
         }
     }

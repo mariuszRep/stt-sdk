@@ -45,6 +45,9 @@ pub enum Error {
     /// The credential store could not keep or read a key.
     #[error("the key store failed: {0}")]
     KeyStore(String),
+    /// The file of picked models could not be read or written.
+    #[error("the picks file failed: {0}")]
+    Storage(String),
     /// A long-running operation ended without success.
     #[error("operation {id} ended {state}: {message}")]
     Operation {

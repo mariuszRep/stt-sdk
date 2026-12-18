@@ -1,7 +1,7 @@
 //! Deepgram's own API read into the contract: a file to `POST /v1/listen` (the audio as the
 //! body, the settings in the query), live transcription over `/v1/listen` as a socket (raw PCM
-//! in, `Results` out), and read-aloud by `POST /v1/speak`. Deepgram takes no prompt; the words to
-//! favour go as `keyterm`.
+//! in, `Results` out), read-aloud by `POST /v1/speak` and its models from `GET /v1/models`.
+//! Deepgram takes no prompt; the words to favour go as `keyterm`.
 
 use reqwest::header::CONTENT_TYPE;
 use reqwest::RequestBuilder;
@@ -9,10 +9,47 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::live::chosen_model;
-use crate::{Error, LiveConfig, LiveEvent, Result, SpeechRequest, Transcription, TranscriptionRequest};
+use crate::models::speech_capabilities;
+use crate::{
+    Error, LiveConfig, LiveEvent, Model, ModelKind, Provider, Result, SpeechRequest, Transcription,
+    TranscriptionRequest,
+};
 
 pub(crate) const LISTEN: &str = "/v1/listen";
 pub(crate) const SPEAK: &str = "/v1/speak";
+
+/// The models Deepgram lists (`GET /v1/models`), one per canonical name with every language of
+/// its versions: the speech models that take a file (live too when Deepgram says `streaming`)
+/// and the voices that read aloud.
+pub(crate) fn models(answer: &Value) -> Vec<Model> {
+    let mut list: Vec<Model> = Vec::new();
+    let rows = |part: &str| answer[part].as_array().map(Vec::as_slice).unwrap_or_default();
+    let speech = rows("stt").iter().filter(|row| row["batch"] == true).map(|row| (row, ModelKind::Speech));
+    let voices = rows("tts").iter().map(|row| (row, ModelKind::Voice));
+    for (row, kind) in speech.chain(voices) {
+        let Some(id) = row["canonical_name"].as_str() else {
+            continue;
+        };
+        let at = match list.iter().position(|model| model.id == id) {
+            Some(at) => at,
+            None => {
+                list.push(Model::cloud(Provider::Deepgram, id, kind.clone()));
+                list.len() - 1
+            }
+        };
+        let model = &mut list[at];
+        if kind == ModelKind::Speech {
+            let streaming = model.can("streaming") || row["streaming"] == true;
+            model.capabilities = speech_capabilities(false, streaming);
+        }
+        for language in row["languages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !model.languages.iter().any(|known| known == language) {
+                model.languages.push(language.to_owned());
+            }
+        }
+    }
+    list
+}
 
 /// The audio's type, by its file name's extension.
 fn audio_type(file_name: &str) -> &'static str {
@@ -207,6 +244,29 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Task;
+
+    #[test]
+    fn models_are_merged_by_canonical_name() {
+        let answer = json!({
+            "stt": [
+                {"name": "nova-3", "canonical_name": "nova-3", "languages": ["en"], "batch": true, "streaming": false},
+                {"name": "nova-3", "canonical_name": "nova-3", "languages": ["en", "pl"], "batch": true, "streaming": true},
+                {"name": "general", "canonical_name": "whisper-large", "languages": ["en"], "batch": true, "streaming": false},
+                {"name": "flux", "canonical_name": "flux-general-en", "languages": ["en"], "batch": false, "streaming": true},
+            ],
+            "tts": [{"name": "thalia", "canonical_name": "aura-2-thalia-en", "languages": ["en"]}],
+        });
+        let list = models(&answer);
+        let tasks: Vec<_> = list.iter().map(|m| (m.id.as_str(), m.tasks())).collect();
+        assert_eq!(tasks, [
+            ("nova-3", vec![Task::Transcription, Task::Live]),
+            ("whisper-large", vec![Task::Transcription]),
+            ("aura-2-thalia-en", vec![Task::Speech]),
+        ]);
+        assert_eq!(list[0].languages, ["en", "pl"]);
+        assert!(list.iter().all(|m| m.provider() == Some(Provider::Deepgram)));
+    }
 
     fn results(text: &str, is_final: bool, from_finalize: bool) -> Value {
         json!({

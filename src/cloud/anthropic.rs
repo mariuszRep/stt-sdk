@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::chat::Piece;
 use crate::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatCompletion, ChatRequest, Delta, Error, Message,
-    Result, ToolCall, ToolCallFunction, Usage,
+    Model, ModelKind, Provider, Result, ToolCall, ToolCallFunction, Usage,
 };
 
 /// The API version every call names.
@@ -19,6 +19,18 @@ pub(crate) const MESSAGES: &str = "/v1/messages";
 
 /// Anthropic needs `max_tokens`; this one leaves room for thinking before the answer.
 const MAX_TOKENS: u32 = 16_000;
+
+/// The models Anthropic lists (`GET /v1/models`): every one chats; its display name is the name.
+pub(crate) fn models(answer: &Value) -> Vec<Model> {
+    let rows = answer["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let mut model = Model::cloud(Provider::Anthropic, row["id"].as_str()?, ModelKind::Language);
+            model.name = row["display_name"].as_str().map(str::to_owned);
+            Some(model)
+        })
+        .collect()
+}
 
 /// The request in Anthropic's shape.
 pub(crate) fn body(request: &ChatRequest, stream: bool) -> Result<Value> {
@@ -359,6 +371,20 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Task;
+
+    #[test]
+    fn every_listed_model_chats() {
+        let answer = json!({"data": [
+            {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created_at": "2026-09-01T00:00:00Z"},
+            {"type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"},
+        ], "has_more": false});
+        let list = models(&answer);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name.as_deref(), Some("Claude Sonnet 5.5"));
+        assert_eq!(list[0].provider(), Some(Provider::Anthropic));
+        assert!(list.iter().all(|m| m.tasks() == [Task::Chat]));
+    }
 
     #[test]
     fn the_request_is_anthropics_shape() {
