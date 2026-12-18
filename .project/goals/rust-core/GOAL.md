@@ -26,3 +26,8 @@ description: "A Rust crate with one client covering every STT Server call: model
 **Not in this goal:** cloud providers, keys, model picking; retiring the npm package.
 
 **Changes:** new crate in this repository (`Cargo.toml`, `src/`), README.
+
+## Verification log
+
+- 2026-12-16: `cargo test` 19 pass, clippy clean (a1e0d8e).
+- 2026-12-18: live check `cargo run --example real_server` against an own STT Server 0.3.8 copy (candidate 7ff6c212, port 54600, `--models-dir ollama` read-only, data dir in a temp folder): listed llama3.2, qwen3:4b-instruct, s1-mini; warmed llama3.2 (keep 300s); whole and streamed chat answered. Server copy stopped after.
