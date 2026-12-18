@@ -2,24 +2,34 @@
 
 ## Rust crate `stt-sdk` (new)
 
-One client, `Client`, is the single entry point to STT Server and the cloud providers
-(OpenAI, Anthropic, Groq, Deepgram). It covers:
+One client, `Client`, is the single entry point to STT Server, the cloud providers
+(OpenAI, Anthropic, Groq, Deepgram, Gemini, OpenRouter) and custom OpenAI-compatible endpoints. It covers:
 
 - **Models:** the model list of every kind (speech, language, embeddings, voices) and what each model can do
   (`model.tasks()`). `client.models()` on a cloud client reads the provider's live list, to pick from when the
   provider is added. Neither OpenAI nor Groq says what a model is for, so the SDK reads it from the id
   (Whisper and `transcribe` models transcribe, `tts` models read aloud, the rest chat); a model the SDK has no call for
-  (embeddings, images, moderation, realtime) is left out. Anthropic's models all chat; Deepgram says it.
+  (embeddings, images, moderation, realtime) is left out. Gemini and custom endpoints are read the same way;
+  OpenRouter's list is its chat models plus its voices. A model whose task the provider does not offer is left out.
+  Anthropic's models all chat; Deepgram says it.
 - **Your models, one master list:** `Catalog::new(keys, picks_path, Some(stt_server))`. `catalog.pick(provider, models)`
   keeps a provider's picks in a JSON file (written whole, then moved into place). `catalog.list()` gives STT Server's
   models plus the picks of every provider that has a key. A pick shows at once; removing a provider's key removes
   its models. The SDK keeps no model list of its own.
 - **Loading:** `warm(model, keep_alive)`, `unload`, `loaded`, and a `keep_alive` option on every model call. The SDK passes `keep_alive` to the server unchanged.
-- **Chat:** whole or streamed answers, with tools and JSON schema.
+- **Chat:** whole or streamed answers, with tools and JSON schema. The usage keeps OpenAI's `prompt_tokens_details`
+  (`cached_tokens`, `cache_write_tokens`) and `completion_tokens_details` (`reasoning_tokens`).
+  After a stream ends, `stream.finished()` says whether the service sent its end marker or the connection closed.
 - **Audio:** transcription, translation, live transcription (`/v1/realtime`), and read-aloud (`speech`).
+- **Speakers (STT Server):** `detect_speech` (where the speech is), `embed_speakers` (a voice fingerprint per
+  stretch), `diarize` (who spoke when) and `speaker_embedding_supported`.
 - **Cloud providers:** `Client::cloud(provider, keys)` reaches OpenAI (chat, transcription, translation, live, read-aloud),
-  Anthropic (chat), Groq (chat, transcription, translation, read-aloud) and Deepgram (transcription, live, read-aloud)
-  in the same calls and types. A task a provider does not offer fails with `Error::Unsupported`.
+  Anthropic (chat), Groq (chat, transcription, translation, read-aloud), Deepgram (transcription, live, read-aloud),
+  Gemini (chat) and OpenRouter (chat, read-aloud) in the same calls and types. A task a provider does not offer fails
+  with `Error::Unsupported`.
+- **Custom endpoints:** `Client::compatible(base_url, key)` reaches any OpenAI-compatible endpoint at its base URL
+  (the part before `/chat/completions`), with an optional key held by the client. It answers for itself what it offers.
+- **Connection ahead of a call:** `client.connect()` opens the pooled connection with one keyless `HEAD`.
 - **Keys:** `Keys` keeps each provider's key in the Windows credential store (`Keys::credential_store("<name>")`;
   a test instance uses its own name). `client.add_key(key)` checks the key with the provider before keeping it.
   `Keys::put` and `Keys::get` are the one way in and out, for an app that syncs keys with an account.
@@ -52,8 +62,8 @@ let text = openai.transcribe(&TranscriptionRequest::new(wav, "clip.wav").model("
 
 To check it:
 
-- `cargo test` runs every call against stand-in servers: STT Server, OpenAI, Groq, Anthropic and Deepgram.
-  No network, no real keys.
+- `cargo test` runs every call against stand-in servers: STT Server, OpenAI, Groq, Anthropic, Deepgram, Gemini,
+  OpenRouter and a custom endpoint. No network, no real keys.
 - `cargo run --example real_server` runs once against a real server. Set `STT_SERVER_URL` and `STT_SERVER_TOKEN` first.
 
 The TypeScript package below is unchanged until it is retired.

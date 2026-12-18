@@ -1,7 +1,8 @@
 //! # stt-sdk
 //!
-//! One client, [`Client`], for STT Server and the cloud providers (OpenAI, Anthropic, Groq,
-//! Deepgram), in the OpenAI shape:
+//! One client, [`Client`], for STT Server, the cloud providers (OpenAI, Anthropic, Groq,
+//! Deepgram, Gemini, OpenRouter) and custom OpenAI-compatible endpoints ([`Client::compatible`]),
+//! in the OpenAI shape:
 //!
 //! - the model list, every kind (speech, language, embeddings, voices), with what each can do
 //!   ([`Model::tasks`]): STT Server's, or a cloud provider's live list to pick from (without the
@@ -11,9 +12,12 @@
 //! - [`Client::warm`] with a [`KeepAlive`], unload, the loaded models, and a `keep_alive`
 //!   option on every model call, passed to STT Server unchanged (a cloud provider has no
 //!   warming, so it is not sent there);
-//! - chat completions (whole and streamed, tools, JSON schema), transcription, translation,
-//!   live transcription and read-aloud, on every service that offers them ([`Provider::tasks`]);
-//! - health and readiness;
+//! - chat completions (whole and streamed, tools, JSON schema; the usage with cached and reasoning
+//!   tokens; a stream that says whether it ended, [`ChatStream::finished`]), transcription,
+//!   translation, live transcription and read-aloud, on every service that offers them
+//!   ([`Provider::tasks`]);
+//! - STT Server's speaker calls: where the speech is, voice fingerprints and who spoke when;
+//! - health and readiness, and a connection opened ahead of a call ([`Client::connect`]);
 //! - model management: install, remove, default model, models folder;
 //! - each cloud provider's key, checked when it is added ([`Client::add_key`]) and kept in the
 //!   Windows credential store ([`Keys`]).
