@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::client::Client;
-use crate::{Error, KeepAlive, Result};
+use crate::cloud::{anthropic, openai};
+use crate::{Error, KeepAlive, Provider, Result, Task};
+
+/// The OpenAI-shaped chat path: STT Server, OpenAI and Groq.
+const CHAT: &str = "/v1/chat/completions";
 
 mod bytes_stream {
     use futures_util::Stream;
@@ -272,6 +276,30 @@ pub struct ChatStream {
     bytes: Pin<ByteStream>,
     buffer: Vec<u8>,
     done: bool,
+    format: Format,
+}
+
+/// How the service streams: OpenAI's chunks as they are, or Anthropic's events read into them.
+enum Format {
+    OpenAi,
+    Anthropic(anthropic::Stream),
+}
+
+/// What one event of the stream gives.
+pub(crate) enum Piece {
+    Chunk(Result<ChatChunk>),
+    Skip,
+    Done,
+}
+
+impl Format {
+    fn piece(&mut self, data: Result<Value>) -> Piece {
+        match (self, data) {
+            (_, Err(err)) => Piece::Chunk(Err(err)),
+            (Format::OpenAi, Ok(value)) => Piece::Chunk(serde_json::from_value(value).map_err(Into::into)),
+            (Format::Anthropic(stream), Ok(value)) => stream.piece(value),
+        }
+    }
 }
 
 impl ChatStream {
@@ -282,13 +310,18 @@ impl ChatStream {
                 return None;
             }
             if let Some(event) = take_event(&mut self.buffer) {
-                match parse_event(&event) {
-                    Event::Skip => continue,
-                    Event::Done => {
+                let piece = match parse_event(&event) {
+                    Event::Skip => Piece::Skip,
+                    Event::Done => Piece::Done,
+                    Event::Data(data) => self.format.piece(data),
+                };
+                match piece {
+                    Piece::Skip => continue,
+                    Piece::Done => {
                         self.done = true;
                         return None;
                     }
-                    Event::Chunk(chunk) => return Some(chunk),
+                    Piece::Chunk(chunk) => return Some(chunk),
                 }
             }
             match self.bytes.next().await {
@@ -302,7 +335,10 @@ impl ChatStream {
                     // A last event without its blank line.
                     let rest = std::mem::take(&mut self.buffer);
                     return match parse_event(&rest) {
-                        Event::Chunk(chunk) => Some(chunk),
+                        Event::Data(data) => match self.format.piece(data) {
+                            Piece::Chunk(chunk) => Some(chunk),
+                            Piece::Skip | Piece::Done => None,
+                        },
                         _ => None,
                     };
                 }
@@ -329,7 +365,8 @@ impl std::fmt::Debug for ChatStream {
 enum Event {
     Skip,
     Done,
-    Chunk(Result<ChatChunk>),
+    /// An event's JSON; an `error` the service sent mid-stream is the error.
+    Data(Result<Value>),
 }
 
 /// Takes one server-sent event (up to a blank line) off the front of `buffer`.
@@ -367,38 +404,58 @@ fn parse_event(event: &[u8]) -> Event {
     }
     let value: Value = match serde_json::from_str(&data) {
         Ok(v) => v,
-        Err(e) => return Event::Chunk(Err(e.into())),
+        Err(e) => return Event::Data(Err(e.into())),
     };
     if let Some(error) = value.get("error") {
         let body = serde_json::json!({ "error": error }).to_string();
-        return Event::Chunk(Err(Error::from_body(500, &body)));
+        return Event::Data(Err(Error::from_body(500, &body)));
     }
-    Event::Chunk(serde_json::from_value(value).map_err(Into::into))
+    Event::Data(Ok(value))
 }
 
 impl Client {
     /// A whole chat answer.
     pub async fn chat(&self, request: &ChatRequest) -> Result<ChatCompletion> {
-        let mut request = request.clone();
-        request.stream = false;
-        self.post_json("/v1/chat/completions", &request).await
+        let (path, body, format) = self.chat_call(request, false)?;
+        let builder = self.call(Method::POST, path)?.json(&body);
+        match format {
+            Format::OpenAi => self.json(builder).await,
+            Format::Anthropic(_) => anthropic::completion(self.json(builder).await?),
+        }
     }
 
     /// A chat answer streamed piece by piece.
     pub async fn chat_stream(&self, request: &ChatRequest) -> Result<ChatStream> {
-        let mut request = request.clone();
-        request.stream = true;
+        let (path, body, format) = self.chat_call(request, true)?;
         let response = self
             .send(
-                self.request(Method::POST, "/v1/chat/completions")?
+                self.call(Method::POST, path)?
                     .header("accept", "text/event-stream")
-                    .json(&request),
+                    .json(&body),
             )
             .await?;
         Ok(ChatStream {
             bytes: Box::pin(Box::new(response.bytes_stream()) as ByteStream),
             buffer: Vec::new(),
             done: false,
+            format,
+        })
+    }
+
+    /// Where a chat call goes, what it sends and how its answer reads, for this service.
+    fn chat_call(&self, request: &ChatRequest, stream: bool) -> Result<(&'static str, Value, Format)> {
+        Ok(match self.offering(Task::Chat)? {
+            None => {
+                let mut request = request.clone();
+                request.stream = stream;
+                (CHAT, serde_json::to_value(request)?, Format::OpenAi)
+            }
+            Some(Provider::Anthropic) => (
+                anthropic::MESSAGES,
+                anthropic::body(request, stream)?,
+                Format::Anthropic(anthropic::Stream::default()),
+            ),
+            Some(_) => (CHAT, openai::chat_body(request, stream)?, Format::OpenAi),
         })
     }
 }
@@ -412,8 +469,11 @@ mod tests {
         let mut buffer = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
         let first = take_event(&mut buffer).unwrap();
         match parse_event(&first) {
-            Event::Chunk(Ok(chunk)) => assert_eq!(chunk.text(), "Hi"),
-            _ => panic!("expected a chunk"),
+            Event::Data(data) => match Format::OpenAi.piece(data) {
+                Piece::Chunk(Ok(chunk)) => assert_eq!(chunk.text(), "Hi"),
+                _ => panic!("expected a chunk"),
+            },
+            _ => panic!("expected data"),
         }
         let second = take_event(&mut buffer).unwrap();
         assert!(matches!(parse_event(&second), Event::Done));
@@ -424,7 +484,7 @@ mod tests {
     #[test]
     fn a_streamed_error_becomes_an_error() {
         match parse_event(br#"data: {"error":{"code":"engine_busy","message":"busy"}}"#) {
-            Event::Chunk(Err(err)) => assert!(err.is_busy()),
+            Event::Data(Err(err)) => assert!(err.is_busy()),
             _ => panic!("expected an error"),
         }
     }

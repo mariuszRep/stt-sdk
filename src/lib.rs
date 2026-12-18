@@ -1,16 +1,20 @@
 //! # stt-sdk
 //!
-//! One client, [`Client`], for every STT Server call, in the OpenAI shape:
+//! One client, [`Client`], for STT Server and the cloud providers (OpenAI, Anthropic, Groq,
+//! Deepgram), in the OpenAI shape:
 //!
 //! - the model list, every kind (speech, language, embeddings), with what each can do;
 //! - [`Client::warm`] with a [`KeepAlive`], unload, the loaded models, and a `keep_alive`
-//!   option on every model call, passed to the server unchanged;
-//! - chat completions (whole and streamed, tools, JSON schema), transcription, translation and
-//!   live transcription (`/v1/realtime`);
+//!   option on every model call, passed to STT Server unchanged (a cloud provider has no
+//!   warming, so it is not sent there);
+//! - chat completions (whole and streamed, tools, JSON schema), transcription, translation,
+//!   live transcription and read-aloud, on every service that offers them ([`Provider::tasks`]);
 //! - health and readiness;
-//! - model management: install, remove, default model, models folder.
+//! - model management: install, remove, default model, models folder;
+//! - each cloud provider's key, checked when it is added ([`Client::add_key`]) and kept in the
+//!   Windows credential store ([`Keys`]).
 //!
-//! Every failure is one [`Error`]. An address and a token are all the client needs:
+//! Every failure is one [`Error`]. An address and a token are all an STT Server client needs:
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), stt_sdk::Error> {
@@ -26,16 +30,33 @@
 //! # Ok(()) }
 //! ```
 //!
-//! The SDK connects to STT Server; it never starts or runs one.
+//! A cloud provider needs its key, added once:
+//!
+//! ```no_run
+//! # async fn run(keys: stt_sdk::Keys) -> Result<(), stt_sdk::Error> {
+//! use stt_sdk::{ChatRequest, Client, Message, Provider};
+//!
+//! let claude = Client::cloud(Provider::Anthropic, keys)?;
+//! claude.add_key("sk-ant-...").await?;
+//! let answer = claude
+//!     .chat(&ChatRequest::new("claude-sonnet-5-5", vec![Message::user("Hello")]))
+//!     .await?;
+//! # Ok(()) }
+//! ```
+//!
+//! The SDK connects to services; it never starts or runs one.
 
 mod audio;
 mod chat;
 mod client;
+mod cloud;
 mod error;
 mod keep_alive;
+mod keys;
 mod live;
 mod manage;
 mod models;
+mod speech;
 mod status;
 
 pub use audio::{Transcription, TranscriptionRequest};
@@ -44,14 +65,19 @@ pub use chat::{
     Message, ToolCall, ToolCallFunction, Usage,
 };
 pub use client::Client;
+pub use cloud::{Provider, Task};
 pub use error::Error;
 pub use keep_alive::KeepAlive;
+#[cfg(windows)]
+pub use keys::CredentialStore;
+pub use keys::{ApiKey, KeyStatus, Keys, MemoryStore, SecretStore};
 pub use live::{LiveConfig, LiveEvent, LiveSession};
 pub use manage::{
     DefaultModel, LocalConfig, ManagedModel, ModelsFolder, Operation, OperationStarted,
     OperationState, RemovedModel, SetDefault,
 };
 pub use models::{LoadStarted, LoadedModel, LoadedModels, Model, ModelKind};
+pub use speech::{Speech, SpeechRequest};
 pub use status::{Health, Readiness};
 
 /// The result of every call.

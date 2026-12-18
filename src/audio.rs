@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::client::Client;
-use crate::{KeepAlive, Result};
+use crate::cloud::deepgram;
+use crate::{KeepAlive, Provider, Result, Task};
 
 /// `POST /v1/audio/transcriptions` or `/v1/audio/translations`: one audio file.
 #[derive(Debug, Clone)]
@@ -76,7 +77,9 @@ impl TranscriptionRequest {
         self
     }
 
-    fn form(&self, translation: bool) -> Result<Form> {
+    /// The form; `server`: with the fields only STT Server takes (boost, priority, keep_alive,
+    /// the target language).
+    fn form(&self, translation: bool, server: bool) -> Form {
         let mut form = Form::new().part(
             "file",
             Part::bytes(self.audio.clone()).file_name(self.file_name.clone()),
@@ -87,19 +90,22 @@ impl TranscriptionRequest {
         };
         form = text(form, "model", &self.model);
         form = text(form, "language", &self.language);
+        form = text(form, "prompt", &self.prompt);
+        form = text(form, "response_format", &self.response_format);
+        form = text(form, "temperature", &self.temperature.map(|t| t.to_string()));
+        for granularity in &self.timestamp_granularities {
+            form = form.text("timestamp_granularities[]", granularity.clone());
+        }
+        if !server {
+            return form;
+        }
         if translation {
             form = text(form, "target_language", &self.target_language);
         }
-        form = text(form, "prompt", &self.prompt);
-        form = text(form, "response_format", &self.response_format);
         form = text(form, "priority", &self.priority);
         form = text(form, "boost_weight", &self.boost_weight.map(|w| w.to_string()));
-        form = text(form, "temperature", &self.temperature.map(|t| t.to_string()));
         for word in &self.boost {
             form = form.text("boost[]", word.clone());
-        }
-        for granularity in &self.timestamp_granularities {
-            form = form.text("timestamp_granularities[]", granularity.clone());
         }
         if let Some(keep) = &self.keep_alive {
             // A form field is text: a number is sent as its digits, text as it is.
@@ -109,7 +115,7 @@ impl TranscriptionRequest {
             };
             form = form.text("keep_alive", value);
         }
-        Ok(form)
+        form
     }
 }
 
@@ -132,24 +138,37 @@ pub struct Transcription {
 impl Client {
     /// Speech to text.
     pub async fn transcribe(&self, request: &TranscriptionRequest) -> Result<Transcription> {
-        self.audio("/v1/audio/transcriptions", request, false).await
+        match self.offering(Task::Transcription)? {
+            Some(Provider::Deepgram) => {
+                let builder = self.call(Method::POST, deepgram::LISTEN)?;
+                deepgram::transcription(self.json(deepgram::listen(builder, request)).await?)
+            }
+            provider => {
+                self.audio("/v1/audio/transcriptions", request, false, provider.is_none())
+                    .await
+            }
+        }
     }
 
     /// Speech to text in another language.
     pub async fn translate(&self, request: &TranscriptionRequest) -> Result<Transcription> {
-        self.audio("/v1/audio/translations", request, true).await
+        let provider = self.offering(Task::Translation)?;
+        self.audio("/v1/audio/translations", request, true, provider.is_none())
+            .await
     }
 
+    /// An OpenAI-shaped audio call; `server`: to STT Server.
     async fn audio(
         &self,
         path: &str,
         request: &TranscriptionRequest,
         translation: bool,
+        server: bool,
     ) -> Result<Transcription> {
         let response = self
             .send(
-                self.request(Method::POST, path)?
-                    .multipart(request.form(translation)?),
+                self.call(Method::POST, path)?
+                    .multipart(request.form(translation, server)),
             )
             .await?;
         let body = response.text().await?;

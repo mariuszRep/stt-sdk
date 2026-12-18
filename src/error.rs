@@ -1,32 +1,46 @@
 use serde_json::Value;
 
+use crate::{ApiKey, Provider};
+
 /// Every failure of the SDK, in one type.
 ///
-/// [`Error::Api`] carries STT Server's own `{"error":{code,message,details}}` answer, so a
-/// caller branches on `code` (`model_loading`, `engine_busy`, `invalid_keep_alive`, ...)
-/// instead of reading message text.
+/// [`Error::Api`] carries the service's own error answer, so a caller branches on `code`
+/// (STT Server's `model_loading`, `engine_busy`, `invalid_keep_alive`, ...; a cloud provider's
+/// `invalid_api_key`, `rate_limit_exceeded`, ...) instead of reading message text.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The server answered with an error.
-    #[error("STT Server refused ({status} {code}): {message}")]
+    /// The service answered with an error.
+    #[error("the service refused ({status} {code}): {message}")]
     Api {
         status: u16,
         code: String,
         message: String,
         details: Option<Value>,
     },
-    /// The server could not be reached, or the connection broke.
-    #[error("could not reach STT Server: {0}")]
+    /// The service could not be reached, or the connection broke.
+    #[error("could not reach the service: {0}")]
     Connection(String),
     /// The call took longer than allowed.
-    #[error("STT Server did not answer in time")]
+    #[error("the service did not answer in time")]
     Timeout,
-    /// The server answered something the SDK does not understand.
-    #[error("unexpected answer from STT Server: {0}")]
+    /// The service answered something the SDK does not understand.
+    #[error("unexpected answer from the service: {0}")]
     Protocol(String),
     /// The address given to the client is not usable.
-    #[error("invalid STT Server address: {0}")]
+    #[error("invalid address: {0}")]
     InvalidAddress(String),
+    /// The provider does not offer this task, or the call is STT Server's only.
+    #[error("{provider} does not offer {task}")]
+    Unsupported { provider: Provider, task: String },
+    /// No key is kept for the provider: add one first.
+    #[error("no key for {0}")]
+    NoKey(Provider),
+    /// The text given as a key cannot be a key.
+    #[error("not an API key: {0}")]
+    InvalidKey(String),
+    /// The credential store could not keep or read a key.
+    #[error("the key store failed: {0}")]
+    KeyStore(String),
     /// A long-running operation ended without success.
     #[error("operation {id} ended {state}: {message}")]
     Operation {
@@ -55,23 +69,54 @@ impl Error {
         }
     }
 
-    /// True when the server is only busy loading or serving: wait and try again.
+    /// True when the service is only busy loading, serving or limiting calls: wait and try
+    /// again. A provider's "no credit" is not busy.
     pub fn is_busy(&self) -> bool {
-        matches!(self.code(), Some("model_loading" | "engine_busy"))
+        matches!(
+            self.code(),
+            Some(
+                "model_loading"
+                    | "engine_busy"
+                    | "rate_limit_exceeded"
+                    | "rate_limit_error"
+                    | "overloaded_error"
+            )
+        )
     }
 
-    /// Builds the error for a failed response body.
+    /// True when a provider refused the key (401 or 403).
+    pub fn is_key_rejected(&self) -> bool {
+        matches!(self.status(), Some(401 | 403))
+    }
+
+    /// The error for a failed response body, with `key` taken out of it first: a provider may
+    /// repeat the key it was sent in its complaint.
+    pub(crate) fn from_failure(status: u16, body: &str, key: Option<&ApiKey>) -> Error {
+        match key {
+            Some(key) => Error::from_body(status, &body.replace(key.expose(), "[key]")),
+            None => Error::from_body(status, body),
+        }
+    }
+
+    /// Builds the error for a failed response body: STT Server's and OpenAI's
+    /// `{"error":{code,message}}`, Anthropic's `{"error":{type,message}}` and Deepgram's
+    /// `{err_code,err_msg}` or `{category,message}`.
     pub(crate) fn from_body(status: u16, body: &str) -> Error {
         let parsed: Option<Value> = serde_json::from_str(body).ok();
         let error = parsed.as_ref().and_then(|v| v.get("error"));
-        let text = |key: &str| {
-            error
-                .and_then(|e| e.get(key))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+        let text = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                error
+                    .and_then(|e| e.get(key))
+                    .or_else(|| parsed.as_ref().and_then(|v| v.get(key)))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
         };
-        let code = text("code").unwrap_or_else(|| format!("http_{status}"));
-        let message = text("message").unwrap_or_else(|| {
+        let code = text(&["code", "type", "err_code", "category"])
+            .filter(|c| c != "error")
+            .unwrap_or_else(|| format!("http_{status}"));
+        let message = text(&["message", "err_msg"]).unwrap_or_else(|| {
             let trimmed = body.trim();
             if trimmed.is_empty() {
                 code.clone()
@@ -145,6 +190,36 @@ mod tests {
             Error::Api { details, .. } => assert_eq!(details.unwrap()["model"], "x"),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn reads_each_providers_error_shape() {
+        let anthropic = Error::from_body(
+            404,
+            r#"{"type":"error","error":{"type":"not_found_error","message":"model: x"}}"#,
+        );
+        assert_eq!(anthropic.code(), Some("not_found_error"));
+        let openai = Error::from_body(
+            429,
+            r#"{"error":{"message":"slow down","type":"requests","code":"rate_limit_exceeded"}}"#,
+        );
+        assert!(openai.is_busy());
+        let no_code = Error::from_body(400, r#"{"error":{"message":"bad","type":"invalid_request_error","code":null}}"#);
+        assert_eq!(no_code.code(), Some("invalid_request_error"));
+        let deepgram = Error::from_body(401, r#"{"err_code":"INVALID_AUTH","err_msg":"Invalid credentials.","request_id":"r"}"#);
+        assert_eq!(deepgram.code(), Some("INVALID_AUTH"));
+        assert!(deepgram.is_key_rejected());
+        assert!(deepgram.to_string().contains("Invalid credentials."));
+        let newer = Error::from_body(400, r#"{"category":"INVALID_QUERY","message":"bad model"}"#);
+        assert_eq!(newer.code(), Some("INVALID_QUERY"));
+    }
+
+    #[test]
+    fn a_key_repeated_in_a_complaint_is_taken_out() {
+        let key = ApiKey::new("sk-secret-1234").unwrap();
+        let err = Error::from_failure(400, r#"{"error":{"message":"bad key sk-secret-1234"}}"#, Some(&key));
+        assert!(!err.to_string().contains("sk-secret"));
+        assert!(err.to_string().contains("[key]"));
     }
 
     #[test]
