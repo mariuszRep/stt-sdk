@@ -270,4 +270,11 @@ impl Client {
     pub async fn system(&self) -> Result<Value> {
         self.get("/v1/local/system").await
     }
+
+    /// Asks the server to stop (admin). It answers before it is gone: the caller that started it
+    /// waits for it to end. The SDK never starts a server; this is for the app that did.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _: Value = self.post_empty("/v1/local/shutdown").await?;
+        Ok(())
+    }
 }

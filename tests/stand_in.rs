@@ -12,9 +12,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use stt_sdk::{
-    ChatRequest, Client, Error, KeepAlive, LiveConfig, LiveEvent, Message, ModelKind,
-    ModelsFolder, OperationState, TranscriptionRequest,
+    ChatRequest, Client, DiarizationRequest, Error, KeepAlive, KnownSpeaker, LiveConfig, LiveEvent,
+    Message, ModelKind, ModelsFolder, OperationState, SpeakerEmbeddingRequest,
+    SpeechDetectionRequest, SpeechSegment, TranscriptionRequest,
 };
+
+mod common;
+
+use common::{last, model_row, read_form, record, serve, Calls};
 
 const TOKEN: &str = "secret";
 
@@ -27,19 +32,10 @@ struct Seen {
 
 type Shared = Arc<Mutex<Seen>>;
 
-fn record(seen: &Shared, what: &str, body: Value) {
-    seen.lock().unwrap().calls.push((what.to_owned(), body));
-}
-
-fn last(seen: &Shared, what: &str) -> Value {
-    seen.lock()
-        .unwrap()
-        .calls
-        .iter()
-        .rev()
-        .find(|(w, _)| w == what)
-        .map(|(_, b)| b.clone())
-        .unwrap_or_else(|| panic!("{what} was not called"))
+impl Calls for Seen {
+    fn calls(&mut self) -> &mut Vec<(String, Value)> {
+        &mut self.calls
+    }
 }
 
 fn refused(status: StatusCode, code: &str, message: &str) -> Response {
@@ -57,15 +53,6 @@ async fn guard(headers: HeaderMap, request: axum::extract::Request, next: axum::
     } else {
         refused(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong token")
     }
-}
-
-fn model_row(id: &str, kind: &str, default: bool) -> Value {
-    json!({
-        "id": id, "object": "model", "owned_by": "local", "name": id.to_uppercase(),
-        "default": default, "type": kind, "roles": [kind],
-        "capabilities": {"streaming": {"status": "supported"}, "translation": {"status": "unsupported"}},
-        "languages": ["en", "pl"], "language_detect": true, "tasks": ["x"]
-    })
 }
 
 async fn models() -> Json<Value> {
@@ -153,31 +140,6 @@ async fn chat(State(seen): State<Shared>, Json(body): Json<Value>) -> Response {
         "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
     })).into_response()
-}
-
-async fn read_form(mut form: Multipart) -> Value {
-    let mut fields = serde_json::Map::new();
-    while let Some(field) = form.next_field().await.unwrap() {
-        let name = field.name().unwrap().to_owned();
-        if name == "file" {
-            let file_name = field.file_name().unwrap().to_owned();
-            let bytes = field.bytes().await.unwrap();
-            fields.insert("file_name".into(), json!(file_name));
-            fields.insert("file_len".into(), json!(bytes.len()));
-        } else {
-            let text = field.text().await.unwrap();
-            match fields.get_mut(&name) {
-                Some(Value::Array(list)) => list.push(json!(text)),
-                _ if name.ends_with("[]") => {
-                    fields.insert(name, json!([text]));
-                }
-                _ => {
-                    fields.insert(name, json!(text));
-                }
-            }
-        }
-    }
-    Value::Object(fields)
 }
 
 async fn transcriptions(State(seen): State<Shared>, form: Multipart) -> Response {
@@ -299,7 +261,42 @@ async fn patch_config(State(seen): State<Shared>, Json(patch): Json<Value>) -> R
 }
 
 async fn system() -> Json<Value> {
-    Json(json!({"server": {"version": "9.9.9"}, "memory": {"total_bytes": 1}}))
+    Json(json!({"server": {"version": "9.9.9"}, "memory": {"total_bytes": 1},
+                "speaker_embedding": {"model": "wespeaker-resnet34", "dim": 3}}))
+}
+
+async fn shutdown(State(seen): State<Shared>) -> Json<Value> {
+    record(&seen, "shutdown", json!({}));
+    Json(json!({"status": "stopping"}))
+}
+
+async fn vad(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "vad", read_form(form).await);
+    Json(json!({"duration": 4.0, "speech_seconds": 3.0, "speech_ratio": 0.75,
+                "segments": [{"start": 0.5, "end": 2.0}, {"start": 2.5, "end": 4.0}]}))
+}
+
+/// Base64 of little-endian `f32` bytes, as the server sends a fingerprint.
+fn base64_floats(values: &[f32]) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn embeddings(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "embeddings", read_form(form).await);
+    Json(json!({"model": "wespeaker-resnet34", "dim": 3, "duration": 4.0, "segments": [
+        {"start": 0.5, "end": 2.0, "embedding": base64_floats(&[0.6, 0.8, 0.0])},
+        {"start": 2.0, "end": 2.3, "embedding": null}
+    ]}))
+}
+
+async fn diarize(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "diarize", read_form(form).await);
+    Json(json!({"model": "wespeaker-resnet34", "duration": 4.0, "segments": [
+        {"type": "transcript.text.segment", "id": "seg_0", "start": 0.5, "end": 2.0, "speaker": "Ann"},
+        {"type": "transcript.text.segment", "id": "seg_1", "start": 2.5, "end": 4.0, "speaker": "A"}
+    ]}))
 }
 
 #[derive(serde::Deserialize)]
@@ -364,8 +361,12 @@ async fn stand_in() -> (Client, Shared) {
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/audio/translations", post(translations))
         .route("/v1/realtime", get(realtime))
+        .route("/v1/audio/vad", post(vad))
+        .route("/v1/audio/embeddings", post(embeddings))
+        .route("/v1/audio/diarize", post(diarize))
         .route("/v1/local/system", get(system))
         .route("/v1/local/config", get(get_config).patch(patch_config))
+        .route("/v1/local/shutdown", post(shutdown))
         .route("/models/manage", get(managed))
         .route("/models/manage/refresh", post(refresh))
         .route("/models/manage/unload", post(unload_speech))
@@ -382,9 +383,7 @@ async fn stand_in() -> (Client, Shared) {
         .route("/models/manage/operations/{id}/cancel", post(cancel))
         .layer(axum::middleware::from_fn(guard))
         .with_state(seen.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let address = serve(app).await;
     (Client::new(&address, Some(TOKEN.into())).unwrap(), seen)
 }
 
@@ -392,7 +391,7 @@ async fn stand_in() -> (Client, Shared) {
 async fn models_of_every_kind_with_what_they_can_do() {
     let (client, _) = stand_in().await;
     let models = client.models().await.unwrap();
-    let kinds: Vec<_> = models.iter().map(|m| m.kind.clone().unwrap()).collect();
+    let kinds: Vec<_> = models.iter().map(|m| m.kind.unwrap()).collect();
     assert_eq!(kinds, [ModelKind::Speech, ModelKind::Language, ModelKind::Embedding]);
     assert!(models[0].default);
     assert!(models[0].can("streaming"));
@@ -624,6 +623,60 @@ async fn model_management() {
     client.update_config(&json!({"keep_alive": "30m"})).await.unwrap();
     assert_eq!(last(&seen, "patch_config"), json!({"keep_alive": "30m"}));
     assert_eq!(client.system().await.unwrap()["server"]["version"], "9.9.9");
+    client.shutdown().await.unwrap();
+    assert_eq!(last(&seen, "shutdown"), json!({}));
+}
+
+#[tokio::test]
+async fn speech_detection_speaker_fingerprints_and_diarization() {
+    let (client, seen) = stand_in().await;
+    assert!(client.speaker_embedding_supported().await.unwrap());
+
+    let mut vad = SpeechDetectionRequest::new(vec![0u8; 640], "chunk.wav");
+    vad.threshold = Some(0.6);
+    vad.min_silence_ms = Some(200);
+    let speech = client.detect_speech(&vad).await.unwrap();
+    assert_eq!(speech.segments, [SpeechSegment { start: 0.5, end: 2.0 }, SpeechSegment { start: 2.5, end: 4.0 }]);
+    assert_eq!((speech.speech_ratio, speech.duration), (0.75, 4.0));
+    let sent = last(&seen, "vad");
+    assert_eq!((sent["file_name"].clone(), sent["file_len"].clone()), (json!("chunk.wav"), json!(640)));
+    assert_eq!((sent["threshold"].clone(), sent["min_silence_ms"].clone()), (json!("0.6"), json!("200")));
+    assert!(sent.get("min_speech_ms").is_none(), "a setting left out takes the server's default");
+
+    let mut embed = SpeakerEmbeddingRequest::new(vec![0u8; 640], "chunk.wav");
+    embed.segments = Some(speech.segments.clone());
+    let prints = client.embed_speakers(&embed).await.unwrap();
+    assert_eq!((prints.model.as_str(), prints.dim), ("wespeaker-resnet34", 3));
+    assert_eq!(prints.segments[0].embedding.as_deref(), Some(&[0.6, 0.8, 0.0][..]));
+    assert_eq!(prints.segments[1].embedding, None);
+    let sent = last(&seen, "embeddings");
+    assert_eq!(sent["encoding_format"], "base64");
+    let segments: Value = serde_json::from_str(sent["segments"].as_str().unwrap()).unwrap();
+    assert_eq!(segments, json!([{"start": 0.5, "end": 2.0}, {"start": 2.5, "end": 4.0}]));
+    client.embed_speakers(&SpeakerEmbeddingRequest::new(vec![1], "a.wav")).await.unwrap();
+    assert!(last(&seen, "embeddings").get("segments").is_none(), "the server finds the speech itself");
+
+    let mut who = DiarizationRequest::new(vec![0u8; 640], "chunk.wav");
+    who.max_speakers = Some(4);
+    who.known_speakers = vec![KnownSpeaker::Embedding { name: "Ann".into(), embedding: vec![0.6, 0.8, 0.0] }];
+    let labels = client.diarize(&who).await.unwrap();
+    assert_eq!(labels.segments.iter().map(|s| s.speaker.as_str()).collect::<Vec<_>>(), ["Ann", "A"]);
+    assert_eq!(labels.segments[0].kind, "transcript.text.segment");
+    let sent = last(&seen, "diarize");
+    assert_eq!(sent["max_speakers"], "4");
+    assert_eq!(sent["known_speaker_names[]"], json!(["Ann"]));
+    assert_eq!(sent["known_speaker_embeddings[]"], json!([base64_floats(&[0.6, 0.8, 0.0])]));
+
+    who.known_speakers = vec![KnownSpeaker::Reference { name: "Bob".into(), audio: vec![1, 2, 3] }];
+    client.diarize(&who).await.unwrap();
+    assert_eq!(last(&seen, "diarize")["known_speaker_references[]"], json!(["data:audio/wav;base64,AQID"]));
+
+    who.known_speakers.push(KnownSpeaker::Embedding { name: "Ann".into(), embedding: vec![1.0] });
+    assert!(matches!(client.diarize(&who).await.unwrap_err(), Error::InvalidRequest(_)), "fingerprints and clips do not mix");
+
+    let cloud = Client::cloud(stt_sdk::Provider::OpenAi, stt_sdk::Keys::in_memory()).unwrap();
+    let refused = cloud.detect_speech(&SpeechDetectionRequest::new(vec![1], "a.wav")).await.unwrap_err();
+    assert!(matches!(refused, Error::Unsupported { .. }), "a speaker call is STT Server's");
 }
 
 #[tokio::test]

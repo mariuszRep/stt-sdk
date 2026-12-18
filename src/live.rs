@@ -1,25 +1,25 @@
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::client::Client;
-use crate::{Error, Result};
+use crate::client::{Client, Wire};
+use crate::cloud::{deepgram, openai};
+use crate::{Error, Provider, Result, Task};
 
 /// How live transcription is set up.
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
-    /// The speech model; `None` uses the server's default.
+    /// The speech model; `None` uses the server's default. OpenAI needs one.
     pub model: Option<String>,
     pub language: Option<String>,
     /// Translate into this language.
     pub target_language: Option<String>,
     pub prompt: Option<String>,
-    /// The sample rate of the 16-bit mono PCM sent (16000, 24000, ...).
+    /// The sample rate of the 16-bit mono PCM sent (16000, 24000, ...). OpenAI takes 24000.
     pub sample_rate: u32,
 }
 
@@ -55,10 +55,60 @@ pub enum LiveEvent {
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// One live transcription over `/v1/realtime`.
+/// One live transcription: STT Server's or OpenAI's realtime socket, or Deepgram's.
 pub struct LiveSession {
     socket: Socket,
     closed: bool,
+    protocol: Protocol,
+}
+
+/// What the socket speaks: each service's frames and events.
+enum Protocol {
+    /// OpenAI's realtime events, with STT Server's text-so-far events.
+    SttServer,
+    /// OpenAI's realtime events; its text deltas are joined into text so far.
+    OpenAi(openai::Deltas),
+    Deepgram(deepgram::Live),
+}
+
+impl Protocol {
+    fn event(&mut self, value: Value) -> LiveEvent {
+        match self {
+            Protocol::SttServer => event_of(value),
+            Protocol::OpenAi(deltas) => deltas.event(&value).unwrap_or_else(|| event_of(value)),
+            Protocol::Deepgram(live) => live.event(value),
+        }
+    }
+
+    /// The frame that carries `pcm`: raw for Deepgram, base64 in an event for the others.
+    fn audio(&mut self, pcm: &[u8]) -> WsMessage {
+        if let Protocol::Deepgram(live) = self {
+            live.sent(pcm.len());
+            return WsMessage::Binary(pcm.to_vec().into());
+        }
+        let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+        text(&json!({ "type": "input_audio_buffer.append", "audio": audio }))
+    }
+
+    /// What a commit sends; Deepgram sends nothing when it holds no audio to finalize.
+    fn commit(&mut self) -> Option<Value> {
+        match self {
+            Protocol::Deepgram(live) => live.commit(),
+            _ => Some(json!({ "type": "input_audio_buffer.commit" })),
+        }
+    }
+
+    /// An event the session made itself, before any from the socket.
+    fn ready(&mut self) -> Option<LiveEvent> {
+        match self {
+            Protocol::Deepgram(live) => live.ready(),
+            _ => None,
+        }
+    }
+}
+
+fn text(value: &Value) -> WsMessage {
+    WsMessage::Text(value.to_string().into())
 }
 
 impl std::fmt::Debug for LiveSession {
@@ -68,48 +118,85 @@ impl std::fmt::Debug for LiveSession {
 }
 
 impl Client {
-    /// Opens live transcription. Answers once the server has accepted the setup.
+    /// Opens live transcription. Answers once the service has accepted the setup.
     pub async fn live(&self, config: &LiveConfig) -> Result<LiveSession> {
-        let mut url = self.url("/v1/realtime")?;
+        let wire = self.offering(Task::Live)?;
+        let mut url = self.url(if wire == Wire::Deepgram { deepgram::LISTEN } else { "/v1/realtime" })?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
             .map_err(|_| Error::InvalidAddress(url.to_string()))?;
-        url.query_pairs_mut().append_pair("intent", "transcription");
-        if let Some(model) = config.model.as_deref().filter(|m| *m != "default") {
-            url.query_pairs_mut().append_pair("model", model);
-        }
+        let (protocol, setup) = match wire {
+            Wire::Deepgram => {
+                deepgram::live_url(&mut url, config);
+                (Protocol::Deepgram(deepgram::Live::new(config.sample_rate)), None)
+            }
+            Wire::OpenAi => {
+                if chosen_model(config).is_none() {
+                    return Err(Error::InvalidRequest("OpenAI live transcription needs a model".into()));
+                }
+                if config.sample_rate != openai::REALTIME_RATE {
+                    return Err(Error::InvalidRequest(format!(
+                        "OpenAI takes live audio at {} Hz",
+                        openai::REALTIME_RATE
+                    )));
+                }
+                url.query_pairs_mut().append_pair("intent", "transcription");
+                let setup = ("session.created", openai::realtime_update(config), "session.updated");
+                (Protocol::OpenAi(openai::Deltas::default()), Some(setup))
+            }
+            Wire::SttServer => {
+                url.query_pairs_mut().append_pair("intent", "transcription");
+                if let Some(model) = chosen_model(config) {
+                    url.query_pairs_mut().append_pair("model", model);
+                }
+                let setup = (
+                    "transcription_session.created",
+                    session_update(config),
+                    "transcription_session.updated",
+                );
+                (Protocol::SttServer, Some(setup))
+            }
+            Wire::Anthropic => return Err(Error::unsupported(Provider::Anthropic, Task::Live)),
+        };
         let mut request = url.as_str().into_client_request()?;
-        if let Some(token) = self.token() {
-            let value = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|e| Error::InvalidAddress(e.to_string()))?;
-            request.headers_mut().insert("authorization", value);
-        }
-        let (socket, _) = tokio_tungstenite::connect_async(request).await?;
+        request.headers_mut().extend(self.auth()?);
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| Error::from_socket(e, self.key().ok().flatten().as_ref()))?;
         let mut session = LiveSession {
             socket,
             closed: false,
+            protocol,
         };
-        session.expect("transcription_session.created").await?;
-        session.send_json(&session_update(config)).await?;
-        session.expect("transcription_session.updated").await?;
+        if let Some((created, update, updated)) = setup {
+            session.expect(created).await?;
+            session.send_json(&update).await?;
+            session.expect(updated).await?;
+        }
         Ok(session)
     }
 }
 
+/// The model asked for; `default` (or none) leaves it to the service.
+pub(crate) fn chosen_model(config: &LiveConfig) -> Option<&str> {
+    config.model.as_deref().filter(|m| *m != "default")
+}
+
+/// The fields that are set, as a JSON object.
+pub(crate) fn set_fields(fields: &[(&str, Option<&str>)]) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter_map(|(key, value)| value.map(|v| ((*key).to_owned(), json!(v))))
+        .collect()
+}
+
 fn session_update(config: &LiveConfig) -> Value {
-    let mut transcription = serde_json::Map::new();
-    let mut put = |key: &str, value: &Option<String>| {
-        if let Some(v) = value {
-            transcription.insert(key.to_owned(), json!(v));
-        }
-    };
-    put(
-        "model",
-        &config.model.clone().filter(|m| m != "default"),
-    );
-    put("language", &config.language);
-    put("target_language", &config.target_language);
-    put("prompt", &config.prompt);
+    let transcription = set_fields(&[
+        ("model", chosen_model(config)),
+        ("language", config.language.as_deref()),
+        ("target_language", config.target_language.as_deref()),
+        ("prompt", config.prompt.as_deref()),
+    ]);
     json!({
         "type": "transcription_session.update",
         "session": {
@@ -123,10 +210,7 @@ fn session_update(config: &LiveConfig) -> Value {
 
 impl LiveSession {
     async fn send_json(&mut self, value: &Value) -> Result<()> {
-        self.socket
-            .send(WsMessage::Text(value.to_string().into()))
-            .await
-            .map_err(Into::into)
+        self.socket.send(text(value)).await.map_err(Into::into)
     }
 
     /// Reads messages until one of type `kind`; an `error` event before it fails.
@@ -159,30 +243,40 @@ impl LiveSession {
 
     /// Sends 16-bit little-endian mono PCM at the configured sample rate.
     pub async fn send_audio(&mut self, pcm: &[u8]) -> Result<()> {
-        let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
-        self.send_json(&json!({ "type": "input_audio_buffer.append", "audio": audio }))
-            .await
+        let frame = self.protocol.audio(pcm);
+        self.socket.send(frame).await.map_err(Into::into)
     }
 
-    /// Ends the current utterance: the server answers with [`LiveEvent::Final`].
+    /// Ends the current utterance: the service answers with [`LiveEvent::Final`].
     pub async fn commit(&mut self) -> Result<()> {
-        self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
-            .await
+        match self.protocol.commit() {
+            Some(message) => self.send_json(&message).await,
+            None => Ok(()),
+        }
     }
 
-    /// Drops the audio sent since the last commit.
+    /// Drops the audio sent since the last commit. Deepgram cannot.
     pub async fn clear(&mut self) -> Result<()> {
+        if let Protocol::Deepgram(_) = self.protocol {
+            return Err(Error::Unsupported {
+                provider: Provider::Deepgram,
+                task: "clearing live audio".into(),
+            });
+        }
         self.send_json(&json!({ "type": "input_audio_buffer.clear" }))
             .await
     }
 
     /// The next event; `None` once the socket is closed.
     pub async fn next_event(&mut self) -> Option<Result<LiveEvent>> {
+        if let Some(event) = self.protocol.ready() {
+            return Some(Ok(event));
+        }
         if self.closed {
             return None;
         }
         match self.read_json().await {
-            Ok(Some(value)) => Some(Ok(event_of(value))),
+            Ok(Some(value)) => Some(Ok(self.protocol.event(value))),
             Ok(None) => {
                 self.closed = true;
                 None
@@ -219,9 +313,13 @@ impl LiveSession {
         ))
     }
 
-    /// Closes the socket.
+    /// Closes the socket (Deepgram is told first, so it ends the stream cleanly).
     pub async fn close(mut self) -> Result<()> {
         self.closed = true;
+        if let Protocol::Deepgram(_) = self.protocol {
+            // The socket may already be gone; closing it below says so.
+            let _ = self.send_json(&json!({ "type": "CloseStream" })).await;
+        }
         self.socket.close(None).await.or_else(|e| match e {
             tokio_tungstenite::tungstenite::Error::ConnectionClosed
             | tokio_tungstenite::tungstenite::Error::AlreadyClosed => Ok(()),
@@ -230,7 +328,8 @@ impl LiveSession {
     }
 }
 
-fn error_of(value: &Value) -> Error {
+/// An `error` event's code and message.
+fn code_and_message(value: &Value) -> (String, String) {
     let code = value["error"]["code"]
         .as_str()
         .unwrap_or("server_error")
@@ -239,6 +338,11 @@ fn error_of(value: &Value) -> Error {
         .as_str()
         .unwrap_or(&code)
         .to_owned();
+    (code, message)
+}
+
+fn error_of(value: &Value) -> Error {
+    let (code, message) = code_and_message(value);
     Error::Api {
         status: 0,
         code,
@@ -261,14 +365,7 @@ fn event_of(value: Value) -> LiveEvent {
             text: text("transcript"),
         },
         Some("error") => {
-            let code = value["error"]["code"]
-                .as_str()
-                .unwrap_or("server_error")
-                .to_owned();
-            let message = value["error"]["message"]
-                .as_str()
-                .unwrap_or(&code)
-                .to_owned();
+            let (code, message) = code_and_message(&value);
             LiveEvent::Error { code, message }
         }
         _ => LiveEvent::Other(value),

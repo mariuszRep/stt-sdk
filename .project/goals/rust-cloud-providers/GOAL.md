@@ -21,3 +21,8 @@ description: "OpenAI, Anthropic, Groq and Deepgram behind the same client; the S
 **Needs first:** `goal:stt-sdk:rust-core`.
 
 **Changes:** crate `src/providers/`, `src/keys/`.
+
+## Verification log
+
+- 2026-12-18: `cargo test` 46 pass (28 unit, 8 cloud stand-ins, 8 STT Server stand-in, 2 doc), `cargo clippy --all-targets -- -D warnings` clean (fac14e6). The stand-ins for OpenAI, Groq, Anthropic and Deepgram check each call's key in the provider's header and answer in the provider's own shapes, errors included: every task each provider offers (chat whole and streamed with tools and JSON schema, transcription, translation, live, read-aloud), a refused key, a missing model, rate limits, a mid-stream error and a refused socket handshake. One test adds an OpenAI key once and every call to OpenAI carries it, a client made later with the same keys too. Keys live in memory in tests; no network, no real keys, the credential store untouched.
+- Not checked against the real services: the Windows credential store (`CredentialStore`), OpenAI's realtime session shape (`session.update` with `type: transcription`), Anthropic's `output_config.format` for a JSON schema, Deepgram's `Finalize` answer.
