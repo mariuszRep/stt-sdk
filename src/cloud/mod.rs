@@ -1,10 +1,12 @@
 //! The cloud providers a [`Client`](crate::Client) reaches beside STT Server: what each offers,
 //! where it lives and how its key is sent. Each provider's own request and answer shapes are in
-//! its file; the rest of the crate speaks the one OpenAI-shaped contract.
+//! its file; the rest of the crate speaks the one OpenAI-shaped contract. Groq, Gemini and
+//! OpenRouter speak OpenAI's shape, as a custom endpoint does ([`Client::compatible`](crate::Client::compatible)).
 
 pub(crate) mod anthropic;
 pub(crate) mod deepgram;
 pub(crate) mod openai;
+pub(crate) mod openrouter;
 
 use std::fmt;
 
@@ -22,6 +24,9 @@ pub enum Provider {
     Anthropic,
     Groq,
     Deepgram,
+    Gemini,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
 }
 
 /// A model task a provider may offer.
@@ -53,20 +58,24 @@ impl fmt::Display for Task {
 
 impl Provider {
     /// Every provider.
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 6] = [
         Provider::OpenAi,
         Provider::Anthropic,
         Provider::Groq,
         Provider::Deepgram,
+        Provider::Gemini,
+        Provider::OpenRouter,
     ];
 
-    /// The provider's id: `openai`, `anthropic`, `groq`, `deepgram`.
+    /// The provider's id: `openai`, `anthropic`, `groq`, `deepgram`, `gemini`, `openrouter`.
     pub fn id(self) -> &'static str {
         match self {
             Provider::OpenAi => "openai",
             Provider::Anthropic => "anthropic",
             Provider::Groq => "groq",
             Provider::Deepgram => "deepgram",
+            Provider::Gemini => "gemini",
+            Provider::OpenRouter => "openrouter",
         }
     }
 
@@ -75,14 +84,23 @@ impl Provider {
         Provider::ALL.into_iter().find(|p| p.id() == id)
     }
 
-    /// The provider's address; every call path is joined under it.
+    /// The provider's address; every call path is joined under it. Gemini's already holds its API
+    /// version ([`Provider::address_has_version`]).
     pub fn address(self) -> &'static str {
         match self {
             Provider::OpenAi => "https://api.openai.com/",
             Provider::Anthropic => "https://api.anthropic.com/",
             Provider::Groq => "https://api.groq.com/openai/",
             Provider::Deepgram => "https://api.deepgram.com/",
+            Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai/",
+            Provider::OpenRouter => "https://openrouter.ai/api/",
         }
+    }
+
+    /// True when the provider's address ends at its API version, as an OpenAI base URL does
+    /// (Gemini's `.../v1beta/openai/`): the call paths are joined under it without their `/v1`.
+    pub fn address_has_version(self) -> bool {
+        self == Provider::Gemini
     }
 
     /// The tasks the provider offers.
@@ -103,6 +121,8 @@ impl Provider {
                 Task::Speech,
             ],
             Provider::Deepgram => &[Task::Transcription, Task::Live, Task::Speech],
+            Provider::Gemini => &[Task::Chat],
+            Provider::OpenRouter => &[Task::Chat, Task::Speech],
         }
     }
 
@@ -113,7 +133,9 @@ impl Provider {
     /// The headers that carry `key`, marked sensitive so nothing prints them.
     pub(crate) fn auth(self, key: &ApiKey) -> HeaderMap {
         let (name, value) = match self {
-            Provider::OpenAi | Provider::Groq => (AUTHORIZATION, format!("Bearer {}", key.expose())),
+            Provider::OpenAi | Provider::Groq | Provider::Gemini | Provider::OpenRouter => {
+                (AUTHORIZATION, format!("Bearer {}", key.expose()))
+            }
             Provider::Deepgram => (AUTHORIZATION, format!("Token {}", key.expose())),
             Provider::Anthropic => (HeaderName::from_static("x-api-key"), key.expose().to_owned()),
         };
@@ -133,10 +155,12 @@ impl Provider {
     }
 
     /// A cheap call that answers only to a valid key: how a key is checked when it is added.
+    /// OpenRouter lists its models to anyone, so its key is checked by its own key call.
     pub(crate) fn key_check_path(self) -> &'static str {
         match self {
-            Provider::OpenAi | Provider::Groq | Provider::Anthropic => crate::models::MODELS,
+            Provider::OpenAi | Provider::Groq | Provider::Anthropic | Provider::Gemini => crate::models::MODELS,
             Provider::Deepgram => "/v1/projects",
+            Provider::OpenRouter => "/v1/key",
         }
     }
 }
@@ -148,6 +172,8 @@ impl fmt::Display for Provider {
             Provider::Anthropic => "Anthropic",
             Provider::Groq => "Groq",
             Provider::Deepgram => "Deepgram",
+            Provider::Gemini => "Gemini",
+            Provider::OpenRouter => "OpenRouter",
         })
     }
 }
@@ -167,6 +193,9 @@ mod tests {
         assert_eq!(anthropic["x-api-key"], "key-12345678");
         assert_eq!(anthropic["anthropic-version"], anthropic::VERSION);
         assert!(anthropic.get(AUTHORIZATION).is_none());
+        for bearer in [Provider::Gemini, Provider::OpenRouter] {
+            assert_eq!(bearer.auth(&key)[AUTHORIZATION], "Bearer key-12345678");
+        }
     }
 
     #[test]
@@ -175,7 +204,10 @@ mod tests {
             assert_eq!(Provider::from_id(provider.id()), Some(provider));
             assert_eq!(serde_json::to_value(provider).unwrap(), provider.id());
         }
-        assert_eq!(Provider::from_id("gemini"), None);
+        assert_eq!(Provider::from_id("mistral"), None);
+        assert_eq!(serde_json::to_value(Provider::OpenRouter).unwrap(), "openrouter");
+        assert!(Provider::Gemini.offers(Task::Chat) && !Provider::Gemini.offers(Task::Speech));
+        assert!(Provider::OpenRouter.offers(Task::Speech) && !Provider::OpenRouter.offers(Task::Transcription));
         assert!(Provider::Anthropic.offers(Task::Chat));
         assert!(!Provider::Anthropic.offers(Task::Speech));
         assert!(!Provider::Deepgram.offers(Task::Chat));

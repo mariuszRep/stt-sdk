@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub use catalog::{Catalog, MasterList, ServerState};
 
 use crate::client::{segment, Client, Wire};
-use crate::cloud::{anthropic, deepgram, openai};
+use crate::cloud::{anthropic, deepgram, openai, openrouter};
 use crate::{KeepAlive, Provider, Result, Task};
 
 /// What a model is for.
@@ -35,7 +35,7 @@ pub enum ModelKind {
 pub struct Model {
     pub id: String,
     /// Who serves the model: `local` for STT Server, a cloud provider's id (`openai`, ...) for
-    /// a provider's ([`Model::provider`]).
+    /// a provider's ([`Model::provider`]), `custom` for a custom endpoint's.
     #[serde(default)]
     pub owned_by: Option<String>,
     #[serde(default)]
@@ -60,12 +60,20 @@ pub struct Model {
     pub extra: Map<String, Value>,
 }
 
+/// Who serves a custom endpoint's models ([`Model::owned_by`]).
+pub(crate) const CUSTOM: &str = "custom";
+
 impl Model {
     /// A cloud provider's model, served by `provider`.
     pub(crate) fn cloud(provider: Provider, id: &str, kind: ModelKind) -> Model {
+        Model::served_by(provider.id(), id, kind)
+    }
+
+    /// A model of a cloud provider or a custom endpoint, served by `owner`.
+    pub(crate) fn served_by(owner: &str, id: &str, kind: ModelKind) -> Model {
         Model {
             id: id.to_owned(),
-            owned_by: Some(provider.id().to_owned()),
+            owned_by: Some(owner.to_owned()),
             name: None,
             kind: Some(kind),
             default: false,
@@ -169,24 +177,35 @@ pub struct LoadedModels {
 }
 
 impl Client {
-    /// Every callable model, of every kind: STT Server's, or the cloud provider's live list
-    /// with what each model is for (the list to pick from when a provider is added; see
-    /// [`Catalog`]). A provider's model the SDK has no call for is left out.
+    /// Every callable model, of every kind: STT Server's, or the cloud provider's or custom
+    /// endpoint's live list with what each model is for (the list to pick from when a provider is
+    /// added; see [`Catalog`]). A model the SDK has no call for, or whose task its provider does
+    /// not offer, is left out.
     pub async fn models(&self) -> Result<Vec<Model>> {
         let wire = self.wire();
         if wire == Wire::SttServer {
             return Ok(self.get::<List<Model>>(MODELS).await?.data);
         }
+        let provider = self.provider();
         let request = self.call(Method::GET, MODELS)?;
-        let mut models = match (wire, self.provider()) {
+        let mut models = match (wire, provider) {
             (Wire::Anthropic, _) => {
                 let request = request.query(&anthropic::MODELS_QUERY);
                 anthropic::models(&self.json::<List<Value>>(request).await?.data)
             }
-            (Wire::OpenAi, Some(provider)) => openai::models(provider, &self.json::<List<Value>>(request).await?.data),
+            (Wire::OpenAi, Some(Provider::OpenRouter)) => {
+                let voices = self.call(Method::GET, MODELS)?.query(&openrouter::VOICES_QUERY);
+                let (chat, voices) =
+                    tokio::try_join!(self.json::<List<Value>>(request), self.json::<List<Value>>(voices))?;
+                openrouter::models(&chat.data, &voices.data)
+            }
+            (Wire::OpenAi, _) => openai::models(provider, &self.json::<List<Value>>(request).await?.data),
             _ => deepgram::models(&self.json(request).await?),
         };
-        models.retain(|model| !model.tasks().is_empty());
+        models.retain(|model| {
+            let tasks = model.tasks();
+            !tasks.is_empty() && provider.map_or(true, |p| tasks.iter().all(|task| p.offers(*task)))
+        });
         Ok(models)
     }
 

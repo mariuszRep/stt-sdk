@@ -10,7 +10,7 @@ use crate::client::{Client, Wire};
 use crate::cloud::{anthropic, openai};
 use crate::{Error, KeepAlive, Provider, Result, Task};
 
-/// The OpenAI-shaped chat path: STT Server, OpenAI and Groq.
+/// The OpenAI-shaped chat path: STT Server and every service that speaks OpenAI's shape.
 const CHAT: &str = "/v1/chat/completions";
 
 mod bytes_stream {
@@ -494,7 +494,7 @@ impl Client {
                 openai::set_stream(&mut body, stream);
                 (CHAT, body, Format::OpenAi)
             }
-            Wire::OpenAi => (CHAT, openai::chat_body(request, stream)?, Format::OpenAi),
+            Wire::OpenAi => (CHAT, openai::chat_body(request, stream, self.provider())?, Format::OpenAi),
             Wire::Anthropic => (
                 anthropic::MESSAGES,
                 anthropic::body(request, stream)?,

@@ -11,9 +11,10 @@ use crate::{ApiKey, Error, Keys, Provider, Result, Task};
 /// How long the client waits to open a connection.
 const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 
-/// The single entry point to one service: STT Server (an address and an optional token) or a
-/// cloud provider (its key from [`Keys`]). Every call speaks the same OpenAI-shaped contract;
-/// a call the service does not offer fails with [`Error::Unsupported`].
+/// The single entry point to one service: STT Server (an address and an optional token), a
+/// cloud provider (its key from [`Keys`]) or a custom OpenAI-compatible endpoint (an address and
+/// an optional key). Every call speaks the same OpenAI-shaped contract; a call the service does
+/// not offer fails with [`Error::Unsupported`].
 ///
 /// Cheap to clone; clones share one connection pool.
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub struct Client {
 enum Service {
     SttServer { token: Option<String> },
     Cloud { provider: Provider, keys: Keys },
+    /// A custom OpenAI-compatible endpoint: it answers for itself what it offers.
+    Compatible { key: Option<ApiKey> },
 }
 
 impl std::fmt::Debug for Service {
@@ -37,6 +40,10 @@ impl std::fmt::Debug for Service {
                 .field("token", &token.as_ref().map(|_| "[set]"))
                 .finish(),
             Service::Cloud { provider, .. } => f.debug_struct("Cloud").field("provider", provider).finish(),
+            Service::Compatible { key } => f
+                .debug_struct("Compatible")
+                .field("key", &key.as_ref().map(|_| "[set]"))
+                .finish(),
         }
     }
 }
@@ -55,6 +62,16 @@ fn base_url(address: &str) -> Result<Url> {
     Ok(base)
 }
 
+/// The `Authorization` header that carries `secret` as a bearer token, marked sensitive so nothing
+/// prints it.
+fn bearer(secret: &str) -> Result<HeaderMap> {
+    let mut value: HeaderValue = format!("Bearer {secret}")
+        .parse()
+        .map_err(|_| Error::InvalidAddress("the token is not header text".into()))?;
+    value.set_sensitive(true);
+    Ok(HeaderMap::from_iter([(reqwest::header::AUTHORIZATION, value)]))
+}
+
 /// The pooled HTTP client every constructor starts from.
 fn http(redirect: Policy) -> Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -64,7 +81,8 @@ fn http(redirect: Policy) -> Result<reqwest::Client> {
         .map_err(|e| Error::Connection(e.to_string()))
 }
 
-/// The wire shape a call speaks: STT Server's own, or a provider's. Groq speaks OpenAI's.
+/// The wire shape a call speaks: STT Server's own, or a provider's. Groq, Gemini, OpenRouter and
+/// a custom endpoint speak OpenAI's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
     SttServer,
@@ -107,6 +125,31 @@ impl Client {
         })
     }
 
+    /// A client for a custom OpenAI-compatible endpoint at `address`, its OpenAI base URL (the part
+    /// before `/chat/completions`, such as `http://127.0.0.1:1234/v1`), with its key when it needs
+    /// one. The endpoint answers for itself what it offers; it is never sent STT Server's calls.
+    /// Like a cloud provider's client it never follows a redirect: the key goes only to `address`.
+    /// The key is held by this client; [`Keys`] keeps the named providers' keys only.
+    pub fn compatible(address: &str, key: Option<&str>) -> Result<Self> {
+        let key = key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(ApiKey::new)
+            .transpose()?;
+        Ok(Client {
+            base: base_url(address)?,
+            service: Service::Compatible { key },
+            http: http(Policy::none())?,
+        })
+    }
+
+    /// Opens the pooled connection to the service ahead of a call, so the call does not wait for
+    /// it: one `HEAD` of the address, without the token or key, whatever it answers. The pool keeps
+    /// the connection while it is idle (90 s). The status the service answered.
+    pub async fn connect(&self) -> Result<u16> {
+        Ok(self.http.head(self.base.clone()).send().await?.status().as_u16())
+    }
+
     /// The service's address.
     pub fn address(&self) -> &Url {
         &self.base
@@ -120,22 +163,25 @@ impl Client {
     pub(crate) fn cloud_keys(&self) -> Option<(Provider, &Keys)> {
         match &self.service {
             Service::Cloud { provider, keys } => Some((*provider, keys)),
-            Service::SttServer { .. } => None,
+            Service::SttServer { .. } | Service::Compatible { .. } => None,
         }
     }
 
     /// The wire this client speaks: STT Server's, or its provider's.
     pub(crate) fn wire(&self) -> Wire {
-        match self.provider() {
-            None => Wire::SttServer,
-            Some(Provider::OpenAi | Provider::Groq) => Wire::OpenAi,
-            Some(Provider::Anthropic) => Wire::Anthropic,
-            Some(Provider::Deepgram) => Wire::Deepgram,
+        match &self.service {
+            Service::SttServer { .. } => Wire::SttServer,
+            Service::Compatible { .. } => Wire::OpenAi,
+            Service::Cloud { provider, .. } => match provider {
+                Provider::OpenAi | Provider::Groq | Provider::Gemini | Provider::OpenRouter => Wire::OpenAi,
+                Provider::Anthropic => Wire::Anthropic,
+                Provider::Deepgram => Wire::Deepgram,
+            },
         }
     }
 
-    /// The wire a `task` call speaks: STT Server's (which answers for itself), or the
-    /// provider's when it offers the task; [`Error::Unsupported`] when it does not.
+    /// The wire a `task` call speaks: STT Server's or a custom endpoint's (each answers for
+    /// itself), or the provider's when it offers the task; [`Error::Unsupported`] when it does not.
     pub(crate) fn offering(&self, task: Task) -> Result<Wire> {
         match self.provider() {
             Some(provider) if !provider.offers(task) => Err(Error::unsupported(provider, task)),
@@ -143,36 +189,37 @@ impl Client {
         }
     }
 
-    /// The provider's key, when it has one.
+    /// The provider's or the custom endpoint's key, when it has one.
     pub(crate) fn key(&self) -> Result<Option<ApiKey>> {
-        match self.cloud_keys() {
-            Some((provider, keys)) => keys.get(provider),
-            None => Ok(None),
-        }
-    }
-
-    /// The headers that carry the token or the provider's key.
-    pub(crate) fn auth(&self) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
         match &self.service {
-            Service::SttServer { token: Some(token) } => {
-                let mut value: HeaderValue = format!("Bearer {token}")
-                    .parse()
-                    .map_err(|_| Error::InvalidAddress("the token is not header text".into()))?;
-                value.set_sensitive(true);
-                headers.insert(reqwest::header::AUTHORIZATION, value);
-            }
-            Service::SttServer { token: None } => {}
-            Service::Cloud { provider, .. } => {
-                headers = provider.auth(&self.key()?.ok_or(Error::NoKey(*provider))?);
-            }
+            Service::Cloud { provider, keys } => keys.get(*provider),
+            Service::Compatible { key } => Ok(key.clone()),
+            Service::SttServer { .. } => Ok(None),
         }
-        Ok(headers)
     }
 
+    /// The headers that carry the token or the key.
+    pub(crate) fn auth(&self) -> Result<HeaderMap> {
+        match &self.service {
+            Service::SttServer { token: Some(token) } => bearer(token),
+            Service::Compatible { key: Some(key) } => bearer(key.expose()),
+            Service::SttServer { token: None } | Service::Compatible { key: None } => Ok(HeaderMap::new()),
+            Service::Cloud { provider, .. } => Ok(provider.auth(&self.key()?.ok_or(Error::NoKey(*provider))?)),
+        }
+    }
+
+    /// The address of `path` (`/v1/...`). An address that ends at its API version (a custom
+    /// endpoint's base URL, Gemini's) takes the path without its `/v1`.
     pub(crate) fn url(&self, path: &str) -> Result<Url> {
+        let path = path.trim_start_matches('/');
+        let versioned = match &self.service {
+            Service::Compatible { .. } => true,
+            Service::Cloud { provider, .. } => provider.address_has_version(),
+            Service::SttServer { .. } => false,
+        };
+        let path = if versioned { path.strip_prefix("v1/").unwrap_or(path) } else { path };
         self.base
-            .join(path.trim_start_matches('/'))
+            .join(path)
             .map_err(|e| Error::InvalidAddress(e.to_string()))
     }
 
@@ -186,15 +233,18 @@ impl Client {
         Ok(self.builder(method, path)?.headers(self.auth()?))
     }
 
-    /// A request for a call only STT Server has (models, loading, management, status).
+    /// A request for a call only STT Server has (models, loading, management, status, speakers).
     pub(crate) fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
-        if let Some(provider) = self.provider() {
-            return Err(Error::Unsupported {
-                provider,
+        match &self.service {
+            Service::SttServer { .. } => self.call(method, path),
+            Service::Cloud { provider, .. } => Err(Error::Unsupported {
+                provider: *provider,
                 task: format!("the STT Server call {path}"),
-            });
+            }),
+            Service::Compatible { .. } => Err(Error::InvalidRequest(format!(
+                "the STT Server call {path} does not go to a custom endpoint"
+            ))),
         }
-        self.call(method, path)
     }
 
     /// Sends the request; a non-success status becomes [`Error::Api`], with the provider's key
@@ -287,6 +337,23 @@ mod tests {
         assert!(!format!("{:?}", Client::new("http://x", Some("secret".into())).unwrap()).contains("secret"));
         assert!(Client::new("ftp://x", None).is_err());
         assert!(Client::new("not an address", None).is_err());
+    }
+
+    #[test]
+    fn a_versioned_address_takes_the_paths_without_their_v1() {
+        let custom = Client::compatible("http://127.0.0.1:1234/v1", Some(" sk-custom-1234 ")).unwrap();
+        assert_eq!(custom.url("/v1/chat/completions").unwrap().as_str(), "http://127.0.0.1:1234/v1/chat/completions");
+        assert_eq!(custom.auth().unwrap()[reqwest::header::AUTHORIZATION], "Bearer sk-custom-1234");
+        assert!(!format!("{custom:?}").contains("sk-custom"));
+        assert!(Client::compatible("http://x/v1", Some("")).unwrap().auth().unwrap().is_empty());
+        assert!(Client::compatible("http://x/v1", Some("short")).is_err());
+        let gemini = Client::cloud(Provider::Gemini, Keys::in_memory()).unwrap();
+        assert_eq!(
+            gemini.url("/v1/models").unwrap().as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
+        let openrouter = Client::cloud(Provider::OpenRouter, Keys::in_memory()).unwrap();
+        assert_eq!(openrouter.url("/v1/chat/completions").unwrap().as_str(), "https://openrouter.ai/api/v1/chat/completions");
     }
 
     #[test]

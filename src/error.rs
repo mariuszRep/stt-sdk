@@ -91,9 +91,18 @@ impl Error {
         )
     }
 
-    /// True when a provider refused the key (401 or 403).
+    /// True when a provider refused the key: 401 or 403, or Google's 400 whose details give the
+    /// reason `API_KEY_INVALID` (Gemini answers an unknown key so).
     pub fn is_key_rejected(&self) -> bool {
-        matches!(self.status(), Some(401 | 403))
+        let google_says_invalid = match self {
+            Error::Api { details: Some(details), .. } => details
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|detail| detail["reason"] == "API_KEY_INVALID"),
+            _ => false,
+        };
+        matches!(self.status(), Some(401 | 403)) || google_says_invalid
     }
 
     pub(crate) fn unsupported(provider: Provider, task: Task) -> Error {
@@ -130,10 +139,14 @@ impl Error {
     }
 
     /// Builds the error for a failed response body: STT Server's and OpenAI's
-    /// `{"error":{code,message}}`, Anthropic's `{"error":{type,message}}` and Deepgram's
-    /// `{err_code,err_msg}` or `{category,message}`.
+    /// `{"error":{code,message}}`, Anthropic's `{"error":{type,message}}`, Deepgram's
+    /// `{err_code,err_msg}` or `{category,message}`, and Google's `{"error":{status,message}}`,
+    /// which Gemini's OpenAI-compatible API sends in a list.
     pub(crate) fn from_body(status: u16, body: &str) -> Error {
-        let parsed: Option<Value> = serde_json::from_str(body).ok();
+        let parsed: Option<Value> = serde_json::from_str(body).ok().map(|value| match value {
+            Value::Array(mut list) if !list.is_empty() => list.swap_remove(0),
+            other => other,
+        });
         let error = parsed.as_ref().and_then(|v| v.get("error"));
         let text = |keys: &[&str]| {
             keys.iter().find_map(|key| {
@@ -144,7 +157,10 @@ impl Error {
                     .map(str::to_owned)
             })
         };
+        // Google's `status` is read inside its `error` only: a top-level `status` is a state.
+        let google_status = || error.and_then(|e| e["status"].as_str()).map(str::to_owned);
         let code = text(&["code", "type", "err_code", "category"])
+            .or_else(google_status)
             .filter(|c| c != "error")
             .unwrap_or_else(|| format!("http_{status}"));
         let message = text(&["message", "err_msg"]).unwrap_or_else(|| {
@@ -231,6 +247,14 @@ mod tests {
         assert!(deepgram.to_string().contains("Invalid credentials."));
         let newer = Error::from_body(400, r#"{"category":"INVALID_QUERY","message":"bad model"}"#);
         assert_eq!(newer.code(), Some("INVALID_QUERY"));
+        let gemini = Error::from_body(400, r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.",
+            "status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}]"#);
+        assert_eq!(gemini.code(), Some("INVALID_ARGUMENT"));
+        assert!(gemini.to_string().contains("API key not valid"));
+        assert!(gemini.is_key_rejected(), "Gemini refuses a key with a 400");
+        let openrouter = Error::from_body(402, r#"{"error":{"code":402,"message":"Insufficient credits"}}"#);
+        assert_eq!(openrouter.code(), Some("http_402"));
+        assert!(!openrouter.is_key_rejected() && !openrouter.is_busy());
     }
 
     #[test]

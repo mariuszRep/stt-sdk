@@ -170,7 +170,9 @@ impl Client {
     /// ([`Error::is_key_rejected`]).
     pub async fn add_key(&self, key: &str) -> Result<KeyStatus> {
         let Some((provider, keys)) = self.cloud_keys() else {
-            return Err(Error::InvalidKey("STT Server takes a token, not a key".into()));
+            return Err(Error::InvalidKey(
+                "a key is added to a cloud provider; STT Server takes a token, a custom endpoint its key when it is made".into(),
+            ));
         };
         let key = ApiKey::new(key)?;
         let check = self

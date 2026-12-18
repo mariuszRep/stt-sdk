@@ -1,11 +1,12 @@
-//! OpenAI's own API, which Groq speaks too: the contract is its shape, so only what STT Server
-//! adds is taken off a request, and the realtime session is set up in OpenAI's form.
+//! OpenAI's own API, which Groq, Gemini, OpenRouter and custom endpoints speak too: the contract is
+//! its shape, so only what STT Server adds is taken off a request, and the realtime session is set
+//! up in OpenAI's form.
 
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::live::set_fields;
-use crate::models::speech_capabilities;
+use crate::models::{speech_capabilities, CUSTOM};
 use crate::{ChatRequest, LiveConfig, LiveEvent, Model, ModelKind, Provider, Result, Task};
 
 /// A request body for OpenAI or Groq: the contract's own shape, without `keep_alive` (warming
@@ -29,14 +30,17 @@ pub(crate) fn set_stream(body: &mut Value, stream: bool) {
     }
 }
 
-/// The chat body for OpenAI or Groq: `max_tokens` sent as `max_completion_tokens` (the newer
-/// models take only that one), and a stream asks for the usage at its end.
-pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
+/// The chat body for `provider` (`None`: a custom endpoint) in OpenAI's shape: a stream asks for
+/// the usage at its end. OpenAI and Groq get `max_tokens` as `max_completion_tokens` (OpenAI's
+/// newer models take only that one); the others keep `max_tokens`, which every compatible API takes.
+pub(crate) fn chat_body(request: &ChatRequest, stream: bool, provider: Option<Provider>) -> Result<Value> {
     let mut body = body(request)?;
     set_stream(&mut body, stream);
     if let Some(fields) = body.as_object_mut() {
-        if let Some(max) = fields.remove("max_tokens") {
-            fields.entry("max_completion_tokens").or_insert(max);
+        if matches!(provider, Some(Provider::OpenAi | Provider::Groq)) {
+            if let Some(max) = fields.remove("max_tokens") {
+                fields.entry("max_completion_tokens").or_insert(max);
+            }
         }
         if stream {
             fields
@@ -49,12 +53,12 @@ pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
 
 /// Words in an id that name what is not a chat completions model: images, video, moderation,
 /// speech to speech, completion-only and Responses-only models, classifiers.
-const NOT_CHAT: [&str; 14] = [
-    "dall-e", "image", "sora", "moderation", "realtime", "audio", "computer-use", "davinci",
+const NOT_CHAT: [&str; 15] = [
+    "dall-e", "image", "sora", "veo", "moderation", "realtime", "audio", "computer-use", "davinci",
     "babbage", "instruct", "codex", "-pro", "deep-research", "guard",
 ];
 
-/// What an OpenAI or Groq model is for, read from its id in lower case (neither provider says):
+/// What a model of an OpenAI-shaped list is for, read from its id in lower case (the list does not say):
 /// embeddings, Whisper and the transcribe models speech to text, the TTS models read-aloud,
 /// [`NOT_CHAT`] none the SDK calls, the rest chat.
 fn kind_of(id: &str) -> ModelKind {
@@ -72,20 +76,25 @@ fn kind_of(id: &str) -> ModelKind {
     }
 }
 
-/// The models OpenAI or Groq lists (`GET /v1/models`, its `data`), each with what it is for; one
-/// Groq has turned off is left out. Whisper translates, except its turbo and distilled forms; on
-/// OpenAI every speech model but the diarizing ones also transcribes live.
-pub(crate) fn models(provider: Provider, rows: &[Value]) -> Vec<Model> {
+/// The models an OpenAI-shaped list gives (`GET /v1/models`, its `data`): OpenAI's, Groq's,
+/// Gemini's or a custom endpoint's (`provider` `None`), each with what it is for. One Groq has
+/// turned off is left out; an id given as a resource name (Gemini's `models/gemini-...`) is the bare
+/// id the calls take. Whisper translates, except its turbo and distilled forms; on OpenAI every
+/// speech model but the diarizing ones also transcribes live.
+pub(crate) fn models(provider: Option<Provider>, rows: &[Value]) -> Vec<Model> {
+    let owner = provider.map_or(CUSTOM, Provider::id);
+    let transcribes_live = provider.is_some_and(|p| p.offers(Task::Live));
     rows.iter()
         .filter(|row| row["active"] != false)
         .filter_map(|row| {
             let id = row["id"].as_str()?;
+            let id = id.strip_prefix("models/").unwrap_or(id);
             let lower = id.to_ascii_lowercase();
             let kind = kind_of(&lower);
-            let mut model = Model::cloud(provider, id, kind);
+            let mut model = Model::served_by(owner, id, kind);
             if kind == ModelKind::Speech {
                 let translates = lower.contains("whisper") && !lower.contains("turbo") && !lower.contains("distil");
-                let live = provider.offers(Task::Live) && !lower.contains("diarize");
+                let live = transcribes_live && !lower.contains("diarize");
                 model.capabilities = speech_capabilities(translates, live);
             }
             model.context_length = row["context_window"].as_u64();
@@ -162,20 +171,26 @@ mod tests {
         let request = ChatRequest::new("gpt", vec![Message::user("hi")])
             .keep_alive("30m")
             .max_tokens(64);
-        let whole = chat_body(&request, false).unwrap();
+        let whole = chat_body(&request, false, Some(Provider::OpenAi)).unwrap();
         assert!(whole.get("keep_alive").is_none());
         assert!(whole.get("max_tokens").is_none());
         assert_eq!(whole["max_completion_tokens"], 64);
         assert!(whole.get("stream").is_none());
-        let streamed = chat_body(&request, true).unwrap();
+        let streamed = chat_body(&request, true, Some(Provider::Groq)).unwrap();
         assert_eq!(streamed["stream"], true);
         assert_eq!(streamed["stream_options"]["include_usage"], true);
+        for compatible in [Some(Provider::Gemini), Some(Provider::OpenRouter), None] {
+            let body = chat_body(&request, false, compatible).unwrap();
+            assert_eq!(body["max_tokens"], 64, "{compatible:?} keeps max_tokens");
+            assert!(body.get("max_completion_tokens").is_none());
+            assert!(body.get("keep_alive").is_none());
+        }
     }
 
     #[test]
     fn each_model_is_read_for_what_it_does() {
         let rows = |ids: &[&str]| -> Vec<Value> { ids.iter().map(|id| json!({"id": id})).collect() };
-        let openai = models(Provider::OpenAi, &rows(&[
+        let openai = models(Some(Provider::OpenAi), &rows(&[
             "gpt-5", "whisper-1", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-mini-tts",
             "text-embedding-3-small", "dall-e-3", "gpt-realtime", "omni-moderation-latest", "o3-pro",
             "gpt-5-codex", "gpt-3.5-turbo-instruct",
@@ -196,7 +211,7 @@ mod tests {
         ]);
         assert!(openai.iter().all(|m| m.provider() == Some(Provider::OpenAi)));
 
-        let groq = models(Provider::Groq, &[
+        let groq = models(Some(Provider::Groq), &[
             json!({"id": "llama-3.3-70b-versatile", "owned_by": "Meta", "active": true, "context_window": 131072}),
             json!({"id": "whisper-large-v3"}), json!({"id": "whisper-large-v3-turbo"}),
             json!({"id": "canopylabs/orpheus-v1-english"}), json!({"id": "old-model", "active": false}),
@@ -209,6 +224,29 @@ mod tests {
         ]);
         assert_eq!(groq[0].context_length, Some(131072));
         assert_eq!(groq[0].owned_by.as_deref(), Some("groq"));
+
+        let gemini = models(Some(Provider::Gemini), &rows(&[
+            "models/gemini-4-flash", "models/gemini-embedding-001", "models/imagen-4.0-generate-001",
+            "models/veo-3.0-generate-001", "models/gemini-4-flash-preview-tts", "models/gemma-3-27b-it",
+        ]));
+        assert_eq!(crate::models::tasks_by_id(&gemini), [
+            ("gemini-4-flash", vec![Task::Chat]),
+            ("gemini-embedding-001", vec![]),
+            ("imagen-4.0-generate-001", vec![]),
+            ("veo-3.0-generate-001", vec![]),
+            ("gemini-4-flash-preview-tts", vec![Task::Speech]),
+            ("gemma-3-27b-it", vec![Task::Chat]),
+        ], "the bare ids; Client::models leaves out the voice Gemini has no call for");
+        assert_eq!(gemini[0].provider(), Some(Provider::Gemini));
+
+        let custom = models(None, &rows(&["qwen3:8b", "whisper-large-v3", "nomic-embed-text"]));
+        assert_eq!(crate::models::tasks_by_id(&custom), [
+            ("qwen3:8b", vec![Task::Chat]),
+            ("whisper-large-v3", vec![Task::Transcription, Task::Translation]),
+            ("nomic-embed-text", vec![]),
+        ], "a custom endpoint transcribes no live audio");
+        assert_eq!(custom[0].owned_by.as_deref(), Some("custom"));
+        assert_eq!(custom[0].provider(), None);
     }
 
     #[test]
