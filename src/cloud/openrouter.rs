@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::{Model, ModelKind, Provider};
 
@@ -39,14 +39,13 @@ pub(crate) fn models(chat: &[Value], voices: &[Value]) -> Vec<Model> {
 /// `vision` from a picture among its inputs. A row that lists neither says nothing.
 fn chat_capabilities(row: &Value) -> Value {
     let lists = |list: &Value, word: &str| list.as_array().map(|items| items.iter().any(|item| item == word));
-    let status = |yes: bool| json!({ "status": if yes { "supported" } else { "unsupported" } });
     let parameters = &row["supported_parameters"];
     let claims = [
         ("tools", lists(parameters, "tools")),
         ("thinking", lists(parameters, "reasoning")),
         ("vision", lists(&row["architecture"]["input_modalities"], "image")),
     ];
-    Value::Object(Map::from_iter(claims.into_iter().filter_map(|(name, yes)| Some((name.to_owned(), status(yes?))))))
+    Value::Object(Map::from_iter(claims.into_iter().filter_map(|(name, yes)| Some((name.to_owned(), crate::models::status(yes?))))))
 }
 
 /// A chat-list row is a language model unless it says its output holds no text.

@@ -379,9 +379,9 @@ mod tests {
         let keys = Keys::in_memory();
         keys.put(Provider::OpenRouter, ApiKey::new("or-key-12345678").unwrap()).unwrap();
         let client = Client::cloud(Provider::OpenRouter, keys).unwrap();
-        let titled = client.with_header("X-Title", "Stanzo").unwrap();
+        let titled = client.with_header("X-Title", "ExampleApp").unwrap();
         let request = titled.call(Method::POST, "/v1/chat/completions").unwrap().build().unwrap();
-        assert_eq!(request.headers()["x-title"], "Stanzo");
+        assert_eq!(request.headers()["x-title"], "ExampleApp");
         let keyed = client.with_header("Authorization", "Bearer other").unwrap();
         let request = keyed.call(Method::POST, "/v1/chat/completions").unwrap().build().unwrap();
         assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer or-key-12345678");
