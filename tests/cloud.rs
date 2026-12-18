@@ -381,7 +381,8 @@ async fn a_key_added_once_is_used_by_every_call_to_that_provider() {
     assert_eq!(openai.translate(&audio().model("whisper-1")).await.unwrap().text, "hello");
     let speech = SpeechRequest::new("gpt-4o-mini-tts", "Hi").voice("alloy");
     assert_eq!(openai.speech(&speech).await.unwrap().audio, vec![1, 2, 3]);
-    let mut live = openai.live(&LiveConfig { sample_rate: 24_000, ..Default::default() }).await.unwrap();
+    let realtime = LiveConfig { model: Some("gpt-4o-transcribe".into()), sample_rate: 24_000, ..Default::default() };
+    let mut live = openai.live(&realtime).await.unwrap();
     live.send_audio(&[0u8; 480]).await.unwrap();
     assert_eq!(live.finish().await.unwrap(), "Hello");
     live.close().await.unwrap();
@@ -460,6 +461,13 @@ async fn openai_audio_speech_and_live() {
     let words = openai.speech(&SpeechRequest::new("gateway", "x")).await.unwrap_err();
     assert!(matches!(words, Error::Protocol(_)), "words are never audio: {words:?}");
 
+    for (wrong, why) in [
+        (LiveConfig { sample_rate: 24_000, ..Default::default() }, "no model"),
+        (LiveConfig { model: Some("gpt-4o-transcribe".into()), ..Default::default() }, "16000 Hz"),
+    ] {
+        let err = openai.live(&wrong).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{why}: {err:?}");
+    }
     let config = LiveConfig { model: Some("gpt-4o-transcribe".into()), language: Some("en".into()), sample_rate: 24_000, ..Default::default() };
     let mut live = openai.live(&config).await.unwrap();
     assert_eq!(last(&server.seen, "openai live_connect"), json!("intent=transcription"));
@@ -571,8 +579,11 @@ async fn deepgram_transcription_speech_live_and_errors() {
                  r#"["keyterm","Stanzo"]"#, r#"["keyterm","Deepgram"]"#] {
         assert!(query.contains(pair), "{pair} in {query}");
     }
-    deepgram.transcribe(&audio().model("nova-3").language("pl")).await.unwrap();
-    assert!(last(&server.seen, "deepgram listen")["query"].to_string().contains(r#"["language","pl"]"#));
+    let mut older = audio().model("nova-2").language("pl");
+    older.boost = vec!["Stanzo".into()];
+    deepgram.transcribe(&older).await.unwrap();
+    let query = last(&server.seen, "deepgram listen")["query"].to_string();
+    assert!(query.contains(r#"["language","pl"]"#) && query.contains(r#"["keywords","Stanzo"]"#), "{query}");
 
     let bad = deepgram.transcribe(&audio().model("bad")).await.unwrap_err();
     assert_eq!((bad.status(), bad.code()), (Some(400), Some("Bad Request")));
@@ -590,14 +601,14 @@ async fn deepgram_transcription_speech_live_and_errors() {
     let connect = last(&server.seen, "deepgram live_connect").to_string();
     assert!(connect.contains(r#"["encoding","linear16"]"#) && connect.contains(r#"["sample_rate","16000"]"#), "{connect}");
     assert_eq!(live.finish().await.unwrap(), "", "nothing sent, nothing to wait for");
-    live.send_audio(&[0u8; 640]).await.unwrap();
+    live.send_audio(&[0u8; 3200]).await.unwrap(); // 0.1 s at 16 kHz
     assert!(matches!(live.next_event().await.unwrap().unwrap(), LiveEvent::Partial { ref tentative, .. } if tentative == "hel"));
     assert!(matches!(live.next_event().await.unwrap().unwrap(), LiveEvent::Partial { ref committed, .. } if committed == "hello"));
     assert_eq!(live.finish().await.unwrap(), "hello world");
     unsupported(live.clear().await.unwrap_err());
     live.close().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(last(&server.seen, "deepgram live_closed")["audio"], 640);
+    assert_eq!(last(&server.seen, "deepgram live_closed")["audio"], 3200);
 
     let (provider, task) = unsupported(deepgram.chat(&ChatRequest::new("x", vec![])).await.unwrap_err());
     assert_eq!((provider, task.as_str()), (Provider::Deepgram, "chat"));

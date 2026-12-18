@@ -29,6 +29,10 @@ pub enum Error {
     /// The address given to the client is not usable.
     #[error("invalid address: {0}")]
     InvalidAddress(String),
+    /// The request cannot go to this service as it is (a missing model, an audio rate it
+    /// does not take).
+    #[error("the request cannot be sent: {0}")]
+    InvalidRequest(String),
     /// The provider does not offer this task, or the call is STT Server's only.
     #[error("{provider} does not offer {task}")]
     Unsupported { provider: Provider, task: String },

@@ -8,6 +8,7 @@ use reqwest::RequestBuilder;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+use crate::live::chosen_model;
 use crate::{Error, LiveConfig, LiveEvent, Result, SpeechRequest, Transcription, TranscriptionRequest};
 
 pub(crate) const LISTEN: &str = "/v1/listen";
@@ -28,7 +29,7 @@ fn audio_type(file_name: &str) -> &'static str {
 }
 
 /// A file to transcribe: the model, punctuation and capitals, the language or that it is to be
-/// found out, and the words to favour.
+/// found out, and the words to favour (`keyterm` on Nova-3, `keywords` on older models).
 pub(crate) fn listen(builder: RequestBuilder, request: &TranscriptionRequest) -> RequestBuilder {
     let mut query: Vec<(&str, &str)> = vec![("smart_format", "true")];
     if let Some(model) = &request.model {
@@ -38,7 +39,11 @@ pub(crate) fn listen(builder: RequestBuilder, request: &TranscriptionRequest) ->
         Some(language) => query.push(("language", language)),
         None => query.push(("detect_language", "true")),
     }
-    query.extend(request.boost.iter().map(|word| ("keyterm", word.as_str())));
+    let boost = match &request.model {
+        Some(model) if !model.starts_with("nova-3") => "keywords",
+        _ => "keyterm",
+    };
+    query.extend(request.boost.iter().map(|word| (boost, word.as_str())));
     builder
         .query(&query)
         .header(CONTENT_TYPE, audio_type(&request.file_name))
@@ -78,7 +83,7 @@ pub(crate) fn speak(builder: RequestBuilder, request: &SpeechRequest) -> Request
 /// changes, punctuation and capitals.
 pub(crate) fn live_url(url: &mut Url, config: &LiveConfig) {
     let mut query = url.query_pairs_mut();
-    if let Some(model) = &config.model {
+    if let Some(model) = chosen_model(config) {
         query.append_pair("model", model);
     }
     if let Some(language) = &config.language {
@@ -92,29 +97,66 @@ pub(crate) fn live_url(url: &mut Url, config: &LiveConfig) {
         .append_pair("smart_format", "true");
 }
 
-/// A live session being read: the text Deepgram has made final in this utterance, and whether
-/// audio was sent since the last commit (a commit with none gives empty text at once).
-#[derive(Debug, Default)]
+/// Audio Deepgram has not made final for longer than this is still waiting for a `Finalize`.
+const PENDING_SECONDS: f64 = 0.05;
+
+/// A live session being read: the text Deepgram has made final in this utterance, how much
+/// audio went out and how far Deepgram's final text reaches. Deepgram answers a `Finalize` only
+/// while it holds audio not yet final, so a commit with none ends the utterance at once.
+#[derive(Debug)]
 pub(crate) struct Live {
+    bytes_per_second: f64,
+    sent_seconds: f64,
+    final_end: f64,
     utterance: u64,
     committed: String,
     revision: u64,
-    unsent: bool,
+    ready: Option<LiveEvent>,
 }
 
 impl Live {
-    /// Audio went out.
-    pub(crate) fn sent(&mut self) {
-        self.unsent = true;
+    /// A session of 16-bit mono PCM at `sample_rate`.
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        Live {
+            bytes_per_second: f64::from(sample_rate.max(1)) * 2.0,
+            sent_seconds: 0.0,
+            final_end: 0.0,
+            utterance: 0,
+            committed: String::new(),
+            revision: 0,
+            ready: None,
+        }
     }
 
-    /// A commit went out.
-    pub(crate) fn committed(&mut self) {
-        self.unsent = false;
+    /// `bytes` of audio went out.
+    pub(crate) fn sent(&mut self, bytes: usize) {
+        self.sent_seconds += bytes as f64 / self.bytes_per_second;
     }
 
-    pub(crate) fn has_unsent(&self) -> bool {
-        self.unsent
+    /// What a commit sends: `Finalize` while Deepgram holds audio not yet final; otherwise
+    /// nothing, and the utterance ends now (its event comes next, from [`Live::ready`]).
+    pub(crate) fn commit(&mut self) -> Option<Value> {
+        if self.sent_seconds - self.final_end > PENDING_SECONDS {
+            return Some(json!({ "type": "Finalize" }));
+        }
+        self.ready = Some(self.end());
+        None
+    }
+
+    /// An event the session made itself, before any from the socket.
+    pub(crate) fn ready(&mut self) -> Option<LiveEvent> {
+        self.ready.take()
+    }
+
+    /// Ends the utterance with the text made final in it.
+    fn end(&mut self) -> LiveEvent {
+        let item_id = format!("dg-{}", self.utterance);
+        self.utterance += 1;
+        self.revision = 0;
+        LiveEvent::Final {
+            item_id,
+            text: std::mem::take(&mut self.committed),
+        }
     }
 
     /// One message of the socket as an event. Text Deepgram makes final joins `committed`; the
@@ -127,19 +169,19 @@ impl Live {
                     .as_str()
                     .unwrap_or_default();
                 let is_final = value["is_final"] == true;
-                if is_final && !text.is_empty() {
-                    if !self.committed.is_empty() {
-                        self.committed.push(' ');
+                if is_final {
+                    let end = value["start"].as_f64().unwrap_or(0.0)
+                        + value["duration"].as_f64().unwrap_or(0.0);
+                    self.final_end = self.final_end.max(end);
+                    if !text.is_empty() {
+                        if !self.committed.is_empty() {
+                            self.committed.push(' ');
+                        }
+                        self.committed.push_str(text);
                     }
-                    self.committed.push_str(text);
                 }
                 if value["from_finalize"] == true {
-                    self.utterance += 1;
-                    self.revision = 0;
-                    return LiveEvent::Final {
-                        item_id,
-                        text: std::mem::take(&mut self.committed),
-                    };
+                    return self.end();
                 }
                 self.revision += 1;
                 LiveEvent::Partial {
@@ -174,8 +216,24 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_waits_for_deepgram_only_while_it_holds_audio() {
+        let mut live = Live::new(16_000);
+        assert_eq!(live.commit(), None, "nothing sent");
+        assert_eq!(live.ready(), Some(LiveEvent::Final { item_id: "dg-0".into(), text: "".into() }));
+        live.sent(32_000);
+        assert_eq!(live.commit(), Some(json!({"type": "Finalize"})), "one second not final yet");
+        let mut covered = results("all of it", true, false);
+        covered["start"] = json!(0.0);
+        covered["duration"] = json!(1.0);
+        live.event(covered);
+        assert_eq!(live.commit(), None, "Deepgram made it all final already");
+        assert_eq!(live.ready(), Some(LiveEvent::Final { item_id: "dg-1".into(), text: "all of it".into() }));
+        assert_eq!(live.ready(), None);
+    }
+
+    #[test]
     fn live_results_read_as_partials_and_a_commit_as_final() {
-        let mut live = Live::default();
+        let mut live = Live::new(16_000);
         assert_eq!(
             live.event(results("hel", false, false)),
             LiveEvent::Partial { item_id: "dg-0".into(), committed: "".into(), tentative: "hel".into(), revision: 1 }

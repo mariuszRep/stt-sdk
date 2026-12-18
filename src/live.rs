@@ -13,7 +13,7 @@ use crate::{Error, Provider, Result, Task};
 /// How live transcription is set up.
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
-    /// The speech model; `None` uses the server's default.
+    /// The speech model; `None` uses the server's default. OpenAI needs one.
     pub model: Option<String>,
     pub language: Option<String>,
     /// Translate into this language.
@@ -83,27 +83,27 @@ impl Protocol {
     /// The frame that carries `pcm`: raw for Deepgram, base64 in an event for the others.
     fn audio(&mut self, pcm: &[u8]) -> WsMessage {
         if let Protocol::Deepgram(live) = self {
-            live.sent();
+            live.sent(pcm.len());
             return WsMessage::Binary(pcm.to_vec().into());
         }
         let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
         text(&json!({ "type": "input_audio_buffer.append", "audio": audio }))
     }
 
-    fn commit(&mut self) -> Value {
+    /// What a commit sends; Deepgram sends nothing when it holds no audio to finalize.
+    fn commit(&mut self) -> Option<Value> {
         match self {
-            Protocol::Deepgram(live) => {
-                live.committed();
-                json!({ "type": "Finalize" })
-            }
-            _ => json!({ "type": "input_audio_buffer.commit" }),
+            Protocol::Deepgram(live) => live.commit(),
+            _ => Some(json!({ "type": "input_audio_buffer.commit" })),
         }
     }
 
-    /// A commit now would give no text: nothing was sent since the last one (Deepgram, which
-    /// answers nothing to an empty commit).
-    fn nothing_to_commit(&self) -> bool {
-        matches!(self, Protocol::Deepgram(live) if !live.has_unsent())
+    /// An event the session made itself, before any from the socket.
+    fn ready(&mut self) -> Option<LiveEvent> {
+        match self {
+            Protocol::Deepgram(live) => live.ready(),
+            _ => None,
+        }
     }
 }
 
@@ -128,16 +128,25 @@ impl Client {
         let (protocol, setup) = match wire {
             Wire::Deepgram => {
                 deepgram::live_url(&mut url, config);
-                (Protocol::Deepgram(deepgram::Live::default()), None)
+                (Protocol::Deepgram(deepgram::Live::new(config.sample_rate)), None)
             }
             Wire::OpenAi => {
+                if chosen_model(config).is_none() {
+                    return Err(Error::InvalidRequest("OpenAI live transcription needs a model".into()));
+                }
+                if config.sample_rate != openai::REALTIME_RATE {
+                    return Err(Error::InvalidRequest(format!(
+                        "OpenAI takes live audio at {} Hz",
+                        openai::REALTIME_RATE
+                    )));
+                }
                 url.query_pairs_mut().append_pair("intent", "transcription");
                 let setup = ("session.created", openai::realtime_update(config), "session.updated");
                 (Protocol::OpenAi(openai::Deltas::default()), Some(setup))
             }
             Wire::SttServer => {
                 url.query_pairs_mut().append_pair("intent", "transcription");
-                if let Some(model) = server_model(config) {
+                if let Some(model) = chosen_model(config) {
                     url.query_pairs_mut().append_pair("model", model);
                 }
                 let setup = (
@@ -168,8 +177,8 @@ impl Client {
     }
 }
 
-/// The model STT Server is asked for; `default` (or none) leaves it to the server.
-fn server_model(config: &LiveConfig) -> Option<&str> {
+/// The model asked for; `default` (or none) leaves it to the service.
+pub(crate) fn chosen_model(config: &LiveConfig) -> Option<&str> {
     config.model.as_deref().filter(|m| *m != "default")
 }
 
@@ -183,7 +192,7 @@ pub(crate) fn set_fields(fields: &[(&str, Option<&str>)]) -> Map<String, Value> 
 
 fn session_update(config: &LiveConfig) -> Value {
     let transcription = set_fields(&[
-        ("model", server_model(config)),
+        ("model", chosen_model(config)),
         ("language", config.language.as_deref()),
         ("target_language", config.target_language.as_deref()),
         ("prompt", config.prompt.as_deref()),
@@ -240,8 +249,10 @@ impl LiveSession {
 
     /// Ends the current utterance: the service answers with [`LiveEvent::Final`].
     pub async fn commit(&mut self) -> Result<()> {
-        let message = self.protocol.commit();
-        self.send_json(&message).await
+        match self.protocol.commit() {
+            Some(message) => self.send_json(&message).await,
+            None => Ok(()),
+        }
     }
 
     /// Drops the audio sent since the last commit. Deepgram cannot.
@@ -258,6 +269,9 @@ impl LiveSession {
 
     /// The next event; `None` once the socket is closed.
     pub async fn next_event(&mut self) -> Option<Result<LiveEvent>> {
+        if let Some(event) = self.protocol.ready() {
+            return Some(Ok(event));
+        }
         if self.closed {
             return None;
         }
@@ -276,9 +290,6 @@ impl LiveSession {
 
     /// Commits and waits for the final text. Nothing said gives empty text.
     pub async fn finish(&mut self) -> Result<String> {
-        if self.protocol.nothing_to_commit() {
-            return Ok(String::new());
-        }
         self.commit().await?;
         while let Some(event) = self.next_event().await {
             match event? {

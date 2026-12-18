@@ -46,8 +46,11 @@ pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
     Ok(body)
 }
 
-/// OpenAI's realtime transcription setup: 16-bit PCM at the configured rate (OpenAI takes
-/// 24000), no turn detection (the caller commits), the model, language and prompt when set.
+/// The only sample rate OpenAI's realtime transcription takes.
+pub(crate) const REALTIME_RATE: u32 = 24_000;
+
+/// OpenAI's realtime transcription setup: 16-bit PCM at 24000 Hz, no turn detection (the caller
+/// commits), the model, language and prompt when set.
 pub(crate) fn realtime_update(config: &LiveConfig) -> Value {
     let transcription = set_fields(&[
         ("model", config.model.as_deref()),
@@ -60,7 +63,7 @@ pub(crate) fn realtime_update(config: &LiveConfig) -> Value {
             "type": "transcription",
             "audio": {
                 "input": {
-                    "format": { "type": "audio/pcm", "rate": config.sample_rate },
+                    "format": { "type": "audio/pcm", "rate": REALTIME_RATE },
                     "transcription": transcription,
                     "turn_detection": null,
                 }

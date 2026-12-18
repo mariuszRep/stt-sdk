@@ -126,15 +126,15 @@ impl Keys {
         Ok(status)
     }
 
-    /// The key for `provider`, from memory or, the first time, the store.
+    /// The key for `provider`, from memory or, the first time, the store. An entry that is
+    /// not a key (the SDK never writes one) counts as none.
     pub fn get(&self, provider: Provider) -> Result<Option<ApiKey>> {
         if let Some(key) = self.memory().get(&provider) {
             return Ok(Some(key.clone()));
         }
-        let Some(text) = self.0.store.get(&entry(provider))? else {
+        let Some(key) = self.0.store.get(&entry(provider))?.and_then(|text| ApiKey::new(&text).ok()) else {
             return Ok(None);
         };
-        let key = ApiKey::new(&text)?;
         self.memory().insert(provider, key.clone());
         Ok(Some(key))
     }
@@ -213,7 +213,10 @@ mod tests {
     fn a_key_already_in_the_store_is_read_once() {
         let store = MemoryStore::default();
         store.set("key:deepgram", "dg-12345678").unwrap();
+        store.set("key:openai", "not a key").unwrap();
         let keys = Keys::new(store);
-        assert_eq!(keys.list().unwrap()[0].provider, Provider::Deepgram);
+        let list = keys.list().unwrap();
+        assert_eq!(list.len(), 1, "an entry that is not a key counts as none");
+        assert_eq!(list[0].provider, Provider::Deepgram);
     }
 }

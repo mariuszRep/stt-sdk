@@ -57,7 +57,8 @@ pub(crate) fn body(request: &ChatRequest, stream: bool) -> Result<Value> {
         body.insert("stream".into(), json!(true));
     }
     if let Some(temperature) = request.temperature {
-        body.insert("temperature".into(), json!(temperature));
+        // OpenAI's scale ends at 2, Anthropic's at 1.
+        body.insert("temperature".into(), json!(temperature.min(1.0)));
     }
     if let Some(Value::Array(list)) = &request.tools {
         body.insert("tools".into(), list.iter().map(tool).collect());
@@ -76,7 +77,13 @@ pub(crate) fn body(request: &ChatRequest, stream: bool) -> Result<Value> {
             json!({ "format": { "type": "json_schema", "schema": schema } }),
         );
     }
-    body.extend(request.extra.clone());
+    for (key, value) in &request.extra {
+        match (key.as_str(), value) {
+            ("stop", Value::String(stop)) => body.insert("stop_sequences".into(), json!([stop])),
+            ("stop", stops) => body.insert("stop_sequences".into(), stops.clone()),
+            _ => body.insert(key.clone(), value.clone()),
+        };
+    }
     Ok(Value::Object(body))
 }
 
@@ -329,11 +336,20 @@ impl Stream {
                     _ => Piece::Skip,
                 }
             }
-            Some("message_delta") => self.chunk(
-                Delta::default(),
-                finish_reason(&event["delta"]["stop_reason"]),
-                Some(usage(self.input_tokens, &event["usage"])),
-            ),
+            Some("message_delta") => {
+                // The delta's counts are the whole message's; prompt counts it may leave out
+                // come from the start.
+                let counts = &event["usage"];
+                let says_prompt = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .iter()
+                    .any(|key| counts.get(*key).is_some());
+                let input = if says_prompt { 0 } else { self.input_tokens };
+                self.chunk(
+                    Delta::default(),
+                    finish_reason(&event["delta"]["stop_reason"]),
+                    Some(usage(input, counts)),
+                )
+            }
             Some("message_stop") => Piece::Done,
             _ => Piece::Skip,
         }
@@ -366,6 +382,8 @@ mod tests {
             )
         }
         .keep_alive("5m")
+        .temperature(1.5)
+        .field("stop", json!("END"))
         .tools(json!([{"type": "function", "function": {"name": "lookup", "description": "Looks up", "parameters": {"type": "object"}}}]))
         .json_schema("answer", json!({"type": "object"}));
         let body = body(&request, true).unwrap();
@@ -382,6 +400,21 @@ mod tests {
         assert_eq!(body["tools"][0]["description"], "Looks up");
         assert_eq!(body["tool_choice"]["type"], "any");
         assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        assert_eq!(body["temperature"], 1.0, "OpenAI's scale goes to 2, Anthropic's to 1");
+        assert_eq!(body["stop_sequences"], json!(["END"]));
+        assert!(body.get("stop").is_none());
+    }
+
+    #[test]
+    fn a_delta_that_repeats_the_prompt_counts_it_once() {
+        let mut stream = Stream::default();
+        stream.piece(json!({"type": "message_start", "message": {"usage": {"input_tokens": 100}}}));
+        let delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                           "usage": {"input_tokens": 100, "output_tokens": 20}});
+        match stream.piece(delta) {
+            Piece::Chunk(Ok(chunk)) => assert_eq!(chunk.usage.unwrap().total_tokens, 120),
+            _ => panic!("expected a chunk"),
+        }
     }
 
     #[test]
