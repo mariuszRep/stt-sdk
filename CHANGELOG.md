@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.2
+
+Since 0.4.1.
+
+Added
+- Rust crate `stt-sdk`: one client for every STT Server call (speech, speech detection, speaker fingerprints and
+  diarization), with shutdown and a header of the caller's.
+- Rust: cloud providers and keys behind the same client: OpenAI, Anthropic, Groq, Deepgram, Gemini, OpenRouter and
+  custom OpenAI-compatible endpoints; read-aloud; connect ahead of a call.
+- Rust: each provider's live model list and one master list of the picks, kept when STT Server is unreachable.
+- Rust: usage keeps cached and reasoning tokens; a stream says whether it ended or was cut off.
+
+Changed
+- The vision: the SDK owns every provider, keys and the master model list, in Rust. The npm package is unchanged.
+
 ## 0.4.1
 
 Since 0.4.0.
