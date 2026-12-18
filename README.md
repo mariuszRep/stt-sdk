@@ -1,4 +1,44 @@
-# @open-vibe-ai/stt-sdk
+# stt-sdk
+
+## Rust crate `stt-sdk` (new)
+
+One client, `Client`, is the single entry point to STT Server. It covers:
+
+- **Models:** the model list of every kind (speech, language, embeddings) and what each model can do.
+- **Loading:** `warm(model, keep_alive)`, `unload`, `loaded`, and a `keep_alive` option on every model call. The SDK passes `keep_alive` to the server unchanged.
+- **Chat:** whole or streamed answers, with tools and JSON schema.
+- **Audio:** transcription, translation, and live transcription (`/v1/realtime`).
+- **Status:** `health` and `readiness`.
+- **Model management:** install, verify, refresh, remove, the default model, the models folder, settings and system info.
+- **Errors:** every failure is one `Error`. `Error::Api` carries the server's `code`, and `is_busy()` tells you to wait and retry.
+
+The client needs only an address and a token. It connects to STT Server and never starts or runs one.
+
+```toml
+[dependencies]
+stt-sdk = { git = "https://github.com/mariuszRep/stt-sdk" }
+```
+
+```rust
+use stt_sdk::{ChatRequest, Client, KeepAlive, Message};
+
+let client = Client::new("http://127.0.0.1:8765", Some(token))?;
+let models = client.models().await?;
+client.warm("qwen3-4b", Some(KeepAlive::text("30m"))).await?;
+let answer = client.chat(&ChatRequest::new("qwen3-4b", vec![Message::user("Hello")])).await?;
+println!("{}", answer.text());
+```
+
+To check it:
+
+- `cargo test` runs every call against a stand-in server.
+- `cargo run --example real_server` runs once against a real server. Set `STT_SERVER_URL` and `STT_SERVER_TOKEN` first.
+
+Cloud providers, keys and model picking are not in the crate yet. The TypeScript package below is unchanged until it is retired.
+
+---
+
+## TypeScript package `@open-vibe-ai/stt-sdk`
 
 Voice Typer provider-communication library. One normalized TypeScript interface for
 local STT runtime endpoints (Faster Whisper, Whisper.cpp) and cloud STT APIs
