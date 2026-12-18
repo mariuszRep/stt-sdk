@@ -48,3 +48,8 @@ Stanzo still calls some providers itself (marked "SDK gap" in its code). The SDK
    1. `Client::shutdown()`: `POST /v1/local/shutdown` (admin), for the app that started the server. Stand-in route and assertion in `tests/stand_in.rs`.
    2. `Client::with_header(name, value)`: a clone of the client that sends a header of the caller's with every request (OpenRouter's `X-Title`); the key's own header always wins. Unit test in `client.rs`.
    3. A cloud speech model's capabilities say `prompt` (not Deepgram) and `language_hint`; an OpenRouter chat model's say `tools`, `thinking` and `vision` when its row lists `supported_parameters` or `architecture.input_modalities`. Unit tests in `deepgram.rs`, `openai.rs`, `openrouter.rs`.
+- 2026-12-18: /code-review of `feature/picked-models` against `feature/rust-cloud-providers`, fixes in 2a4ceda, **untested** (owner order; nothing compiled or run, the new test lines are written, not run):
+   1. A provider error inside a chat stream keeps its numeric `error.code` as the status (401, 402, 429, 502); a code in words stays 500. A chunk with `"error": null` is no error.
+   2. The words that mark OpenAI's completion-only and Responses-only models (`instruct`, `-pro`, `codex` ...) apply to OpenAI's list only, so Groq's instruct models and Gemini's Pro models can be picked.
+   3. A header added with `with_header` is marked sensitive.
+   - Left: a picks file naming a provider this build does not know makes `Catalog::list` fail (needs its own reader); `Client::compatible(..).live(..)` tries OpenAI's realtime socket instead of saying a custom endpoint has no live call.
