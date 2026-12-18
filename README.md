@@ -5,7 +5,15 @@
 One client, `Client`, is the single entry point to STT Server and the cloud providers
 (OpenAI, Anthropic, Groq, Deepgram). It covers:
 
-- **Models:** the model list of every kind (speech, language, embeddings) and what each model can do.
+- **Models:** the model list of every kind (speech, language, embeddings, voices) and what each model can do
+  (`model.tasks()`). `client.models()` on a cloud client reads the provider's live list, to pick from when the
+  provider is added. Neither OpenAI nor Groq says what a model is for, so the SDK reads it from the id
+  (Whisper and `transcribe` models transcribe, `tts` models read aloud, image, moderation and realtime models are
+  left out, the rest chat); Anthropic's models all chat; Deepgram says it.
+- **Your models, one master list:** `Catalog::new(keys, picks_path, Some(stt_server))`. `catalog.pick(provider, models)`
+  keeps a provider's picks in a JSON file (written whole, then moved into place). `catalog.list()` gives STT Server's
+  models plus the picks of every provider that has a key. A pick shows at once; removing a provider's key removes
+  its models. The SDK keeps no model list of its own.
 - **Loading:** `warm(model, keep_alive)`, `unload`, `loaded`, and a `keep_alive` option on every model call. The SDK passes `keep_alive` to the server unchanged.
 - **Chat:** whole or streamed answers, with tools and JSON schema.
 - **Audio:** transcription, translation, live transcription (`/v1/realtime`), and read-aloud (`speech`).
@@ -48,7 +56,7 @@ To check it:
   No network, no real keys.
 - `cargo run --example real_server` runs once against a real server. Set `STT_SERVER_URL` and `STT_SERVER_TOKEN` first.
 
-Model picking is not in the crate yet. The TypeScript package below is unchanged until it is retired.
+The TypeScript package below is unchanged until it is retired.
 
 ---
 
