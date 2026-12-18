@@ -72,23 +72,18 @@ fn kind_of(id: &str) -> ModelKind {
     }
 }
 
-/// The models OpenAI or Groq lists (`GET /v1/models`), each with what it is for. A model the SDK
-/// has no call for, or one Groq has turned off, is left out. Whisper translates, except its
-/// turbo and distilled forms; on OpenAI every speech model also transcribes live.
-pub(crate) fn models(provider: Provider, answer: &Value) -> Vec<Model> {
-    let rows = answer["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+/// The models OpenAI or Groq lists (`GET /v1/models`, its `data`), each with what it is for; one
+/// Groq has turned off is left out. Whisper translates, except its turbo and distilled forms; on
+/// OpenAI every speech model also transcribes live.
+pub(crate) fn models(provider: Provider, rows: &[Value]) -> Vec<Model> {
     rows.iter()
         .filter(|row| row["active"] != false)
         .filter_map(|row| {
             let id = row["id"].as_str()?;
             let lower = id.to_ascii_lowercase();
             let kind = kind_of(&lower);
-            if kind == ModelKind::Other {
-                return None;
-            }
-            let speech = kind == ModelKind::Speech;
             let mut model = Model::cloud(provider, id, kind);
-            if speech {
+            if kind == ModelKind::Speech {
                 let translates = lower.contains("whisper") && !lower.contains("turbo") && !lower.contains("distil");
                 model.capabilities = speech_capabilities(translates, provider.offers(Task::Live));
             }
@@ -178,31 +173,29 @@ mod tests {
 
     #[test]
     fn each_model_is_read_for_what_it_does() {
-        let answer = json!({"object": "list", "data": [
-            {"id": "gpt-5", "object": "model", "owned_by": "system"},
-            {"id": "whisper-1"}, {"id": "gpt-4o-transcribe"}, {"id": "gpt-4o-mini-tts"},
-            {"id": "text-embedding-3-small"}, {"id": "dall-e-3"}, {"id": "gpt-realtime"},
-            {"id": "omni-moderation-latest"},
-        ]});
-        let openai = models(Provider::OpenAi, &answer);
-        let tasks: Vec<_> = openai.iter().map(|m| (m.id.as_str(), m.tasks())).collect();
-        assert_eq!(tasks, [
+        let rows = |ids: &[&str]| -> Vec<Value> { ids.iter().map(|id| json!({"id": id})).collect() };
+        let openai = models(Provider::OpenAi, &rows(&[
+            "gpt-5", "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-tts", "text-embedding-3-small",
+            "dall-e-3", "gpt-realtime", "omni-moderation-latest",
+        ]));
+        assert_eq!(crate::models::tasks_by_id(&openai), [
             ("gpt-5", vec![Task::Chat]),
             ("whisper-1", vec![Task::Transcription, Task::Translation, Task::Live]),
             ("gpt-4o-transcribe", vec![Task::Transcription, Task::Live]),
             ("gpt-4o-mini-tts", vec![Task::Speech]),
             ("text-embedding-3-small", vec![]),
+            ("dall-e-3", vec![]),
+            ("gpt-realtime", vec![]),
+            ("omni-moderation-latest", vec![]),
         ]);
         assert!(openai.iter().all(|m| m.provider() == Some(Provider::OpenAi)));
 
-        let answer = json!({"data": [
-            {"id": "llama-3.3-70b-versatile", "owned_by": "Meta", "active": true, "context_window": 131072},
-            {"id": "whisper-large-v3"}, {"id": "whisper-large-v3-turbo"},
-            {"id": "canopylabs/orpheus-v1-english"}, {"id": "old-model", "active": false},
-        ]});
-        let groq = models(Provider::Groq, &answer);
-        let tasks: Vec<_> = groq.iter().map(|m| (m.id.as_str(), m.tasks())).collect();
-        assert_eq!(tasks, [
+        let groq = models(Provider::Groq, &[
+            json!({"id": "llama-3.3-70b-versatile", "owned_by": "Meta", "active": true, "context_window": 131072}),
+            json!({"id": "whisper-large-v3"}), json!({"id": "whisper-large-v3-turbo"}),
+            json!({"id": "canopylabs/orpheus-v1-english"}), json!({"id": "old-model", "active": false}),
+        ]);
+        assert_eq!(crate::models::tasks_by_id(&groq), [
             ("llama-3.3-70b-versatile", vec![Task::Chat]),
             ("whisper-large-v3", vec![Task::Transcription, Task::Translation]),
             ("whisper-large-v3-turbo", vec![Task::Transcription]),

@@ -15,12 +15,12 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use stt_sdk::{
     ApiKey, Catalog, ChatRequest, Client, Error, KeepAlive, Keys, LiveConfig, LiveEvent, Message,
-    Provider, SpeechRequest, Task, TranscriptionRequest,
+    Model, Provider, SpeechRequest, Task, TranscriptionRequest,
 };
 
 mod common;
 
-use common::{last, read_form, record, serve, Calls};
+use common::{last, model_row, read_form, record, serve, Calls};
 
 const KEY: &str = "good-key-1234";
 
@@ -344,9 +344,7 @@ fn deepgram(seen: &Shared) -> Router {
 // --- STT Server ------------------------------------------------------------------------------
 
 async fn stt_server_models() -> Json<Value> {
-    let row = |id: &str, kind: &str| json!({"id": id, "object": "model", "owned_by": "local", "type": kind,
-        "provider": "stt-server", "capabilities": {"streaming": {"status": "supported"}}});
-    Json(json!({"object": "list", "data": [row("parakeet", "speech"), row("qwen3-4b", "language")]}))
+    Json(json!({"object": "list", "data": [model_row("parakeet", "speech", true), model_row("qwen3-4b", "language", false)]}))
 }
 
 // --- Harness ---------------------------------------------------------------------------------
@@ -394,6 +392,15 @@ fn unsupported(err: Error) -> (Provider, String) {
         Error::Unsupported { provider, task } => (provider, task),
         other => panic!("expected Unsupported, got {other:?}"),
     }
+}
+
+/// Each model's id with its tasks.
+fn listed(models: &[Model]) -> Vec<(&str, Vec<Task>)> {
+    models.iter().map(|m| (m.id.as_str(), m.tasks())).collect()
+}
+
+fn ids(models: &[Model]) -> Vec<&str> {
+    models.iter().map(|m| m.id.as_str()).collect()
 }
 
 // --- Tests -----------------------------------------------------------------------------------
@@ -685,33 +692,30 @@ async fn stt_server_calls_are_not_sent_to_a_cloud_provider() {
 #[tokio::test]
 async fn each_providers_live_model_list_with_what_each_can_do() {
     let server = stand_in().await;
-    let listed = |models: Vec<stt_sdk::Model>| -> Vec<(String, Vec<Task>)> {
-        models.into_iter().map(|m| (m.id.clone(), m.tasks())).collect()
-    };
     let openai = server.keyed(Provider::OpenAi).models().await.unwrap();
     assert!(openai.iter().all(|m| m.provider() == Some(Provider::OpenAi)));
-    assert_eq!(listed(openai), [
-        ("gpt-5".into(), vec![Task::Chat]),
-        ("whisper-1".into(), vec![Task::Transcription, Task::Translation, Task::Live]),
-        ("gpt-4o-mini-tts".into(), vec![Task::Speech]),
-        ("text-embedding-3-small".into(), vec![]),
-    ]);
-    assert_eq!(listed(server.keyed(Provider::Groq).models().await.unwrap()), [
-        ("llama-3.3-70b-versatile".into(), vec![Task::Chat]),
-        ("whisper-large-v3-turbo".into(), vec![Task::Transcription]),
+    assert_eq!(listed(&openai), [
+        ("gpt-5", vec![Task::Chat]),
+        ("whisper-1", vec![Task::Transcription, Task::Translation, Task::Live]),
+        ("gpt-4o-mini-tts", vec![Task::Speech]),
+    ], "image and embedding models have no call in the SDK");
+    let groq = server.keyed(Provider::Groq).models().await.unwrap();
+    assert_eq!(listed(&groq), [
+        ("llama-3.3-70b-versatile", vec![Task::Chat]),
+        ("whisper-large-v3-turbo", vec![Task::Transcription]),
     ]);
     let anthropic = server.keyed(Provider::Anthropic).models().await.unwrap();
     assert_eq!(anthropic[0].name.as_deref(), Some("Claude Sonnet 5.5"));
-    assert_eq!(listed(anthropic), [
-        ("claude-sonnet-5-5".into(), vec![Task::Chat]),
-        ("claude-haiku-5-5".into(), vec![Task::Chat]),
+    assert_eq!(listed(&anthropic), [
+        ("claude-sonnet-5-5", vec![Task::Chat]),
+        ("claude-haiku-5-5", vec![Task::Chat]),
     ]);
     assert_eq!(last(&server.seen, "anthropic models"), json!("limit=1000"));
     let deepgram = server.keyed(Provider::Deepgram).models().await.unwrap();
     assert_eq!(deepgram[0].languages, ["en", "pl"]);
-    assert_eq!(listed(deepgram), [
-        ("nova-3".into(), vec![Task::Transcription, Task::Live]),
-        ("aura-2-thalia-en".into(), vec![Task::Speech]),
+    assert_eq!(listed(&deepgram), [
+        ("nova-3", vec![Task::Transcription, Task::Live]),
+        ("aura-2-thalia-en", vec![Task::Speech]),
     ]);
     let keyless = server.client(Provider::OpenAi, &Keys::in_memory());
     assert!(matches!(keyless.models().await.unwrap_err(), Error::NoKey(Provider::OpenAi)));
@@ -726,13 +730,12 @@ async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_ser
     let _ = std::fs::remove_dir_all(&dir);
     let keys = Keys::in_memory();
     let catalog = Catalog::new(keys.clone(), dir.join("picks.json"), Some(server.stt_server()));
-    let ids = |list: Vec<stt_sdk::Model>| -> Vec<String> { list.into_iter().map(|m| m.id).collect() };
 
     // Adding a provider: its key, then its live list to pick from.
     let openai = server.client(Provider::OpenAi, &keys);
     openai.add_key(KEY).await.unwrap();
     let offered = openai.models().await.unwrap();
-    let pick = |names: &[&str]| -> Vec<stt_sdk::Model> {
+    let pick = |names: &[&str]| -> Vec<Model> {
         offered.iter().filter(|m| names.contains(&m.id.as_str())).cloned().collect()
     };
     catalog.pick(Provider::OpenAi, pick(&["gpt-5", "whisper-1"])).unwrap();
@@ -742,7 +745,7 @@ async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_ser
     catalog.pick(Provider::Anthropic, claude[..1].to_vec()).unwrap();
 
     let list = catalog.list().await.unwrap();
-    assert_eq!(ids(list.clone()), ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "claude-sonnet-5-5"]);
+    assert_eq!(ids(&list), ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "claude-sonnet-5-5"]);
     let tasks: Vec<_> = list.iter().map(|m| (m.provider(), m.tasks())).collect();
     assert_eq!(tasks, [
         (None, vec![Task::Transcription, Task::Live]),
@@ -754,19 +757,19 @@ async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_ser
 
     // A new pick is listed at once.
     catalog.pick(Provider::OpenAi, pick(&["gpt-5", "whisper-1", "gpt-4o-mini-tts"])).unwrap();
-    assert!(ids(catalog.list().await.unwrap()).contains(&"gpt-4o-mini-tts".to_owned()));
+    assert!(ids(&catalog.list().await.unwrap()).contains(&"gpt-4o-mini-tts"));
 
     // A provider's key removed: its models leave the list; they come back with the key.
     keys.remove(Provider::Anthropic).unwrap();
     assert_eq!(
-        ids(catalog.list().await.unwrap()),
+        ids(&catalog.list().await.unwrap()),
         ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "gpt-4o-mini-tts"]
     );
     keys.put(Provider::Anthropic, ApiKey::new(KEY).unwrap()).unwrap();
-    assert!(ids(catalog.list().await.unwrap()).contains(&"claude-sonnet-5-5".to_owned()));
+    assert!(ids(&catalog.list().await.unwrap()).contains(&"claude-sonnet-5-5"));
 
     // The picks live in the file: a catalog made later lists the same.
     let later = Catalog::new(keys, dir.join("picks.json"), None);
-    assert_eq!(ids(later.list().await.unwrap()), ["gpt-5", "whisper-1", "gpt-4o-mini-tts", "claude-sonnet-5-5"]);
+    assert_eq!(ids(&later.list().await.unwrap()), ["gpt-5", "whisper-1", "gpt-4o-mini-tts", "claude-sonnet-5-5"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

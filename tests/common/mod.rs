@@ -56,6 +56,16 @@ pub async fn read_form(mut form: Multipart) -> Value {
     Value::Object(fields)
 }
 
+/// One STT Server `/v1/models` row: it streams, does not translate, knows English and Polish.
+pub fn model_row(id: &str, kind: &str, default: bool) -> Value {
+    json!({
+        "id": id, "object": "model", "owned_by": "local", "name": id.to_uppercase(),
+        "default": default, "type": kind, "roles": [kind],
+        "capabilities": {"streaming": {"status": "supported"}, "translation": {"status": "unsupported"}},
+        "languages": ["en", "pl"], "language_detect": true, "tasks": ["x"]
+    })
+}
+
 /// Serves `app` on a free local port; its address.
 pub async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -20,9 +20,12 @@ pub(crate) const MESSAGES: &str = "/v1/messages";
 /// Anthropic needs `max_tokens`; this one leaves room for thinking before the answer.
 const MAX_TOKENS: u32 = 16_000;
 
-/// The models Anthropic lists (`GET /v1/models`): every one chats; its display name is the name.
-pub(crate) fn models(answer: &Value) -> Vec<Model> {
-    let rows = answer["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+/// The query of a model list call: one page holds every model, so `has_more` is never followed.
+pub(crate) const MODELS_QUERY: [(&str, &str); 1] = [("limit", "1000")];
+
+/// The models Anthropic lists (`GET /v1/models`, its `data`): every one chats; its display name
+/// is the name.
+pub(crate) fn models(rows: &[Value]) -> Vec<Model> {
     rows.iter()
         .filter_map(|row| {
             let mut model = Model::cloud(Provider::Anthropic, row["id"].as_str()?, ModelKind::Language);
@@ -375,11 +378,10 @@ mod tests {
 
     #[test]
     fn every_listed_model_chats() {
-        let answer = json!({"data": [
-            {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created_at": "2026-09-01T00:00:00Z"},
-            {"type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"},
-        ], "has_more": false});
-        let list = models(&answer);
+        let list = models(&[
+            json!({"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created_at": "2026-09-01T00:00:00Z"}),
+            json!({"type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5"}),
+        ]);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name.as_deref(), Some("Claude Sonnet 5.5"));
         assert_eq!(list[0].provider(), Some(Provider::Anthropic));

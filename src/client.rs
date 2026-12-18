@@ -124,20 +124,23 @@ impl Client {
         }
     }
 
+    /// The wire this client speaks: STT Server's, or its provider's.
+    pub(crate) fn wire(&self) -> Wire {
+        match self.provider() {
+            None => Wire::SttServer,
+            Some(Provider::OpenAi | Provider::Groq) => Wire::OpenAi,
+            Some(Provider::Anthropic) => Wire::Anthropic,
+            Some(Provider::Deepgram) => Wire::Deepgram,
+        }
+    }
+
     /// The wire a `task` call speaks: STT Server's (which answers for itself), or the
     /// provider's when it offers the task; [`Error::Unsupported`] when it does not.
     pub(crate) fn offering(&self, task: Task) -> Result<Wire> {
-        let Some(provider) = self.provider() else {
-            return Ok(Wire::SttServer);
-        };
-        if !provider.offers(task) {
-            return Err(Error::unsupported(provider, task));
+        match self.provider() {
+            Some(provider) if !provider.offers(task) => Err(Error::unsupported(provider, task)),
+            _ => Ok(self.wire()),
         }
-        Ok(match provider {
-            Provider::OpenAi | Provider::Groq => Wire::OpenAi,
-            Provider::Anthropic => Wire::Anthropic,
-            Provider::Deepgram => Wire::Deepgram,
-        })
     }
 
     /// The provider's key, when it has one.

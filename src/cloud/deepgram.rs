@@ -23,20 +23,17 @@ pub(crate) const SPEAK: &str = "/v1/speak";
 /// and the voices that read aloud.
 pub(crate) fn models(answer: &Value) -> Vec<Model> {
     let mut list: Vec<Model> = Vec::new();
-    let rows = |part: &str| answer[part].as_array().map(Vec::as_slice).unwrap_or_default();
-    let speech = rows("stt").iter().filter(|row| row["batch"] == true).map(|row| (row, ModelKind::Speech));
-    let voices = rows("tts").iter().map(|row| (row, ModelKind::Voice));
+    let rows = |part: &str| answer[part].as_array().into_iter().flatten();
+    let speech = rows("stt").filter(|row| row["batch"] == true).map(|row| (row, ModelKind::Speech));
+    let voices = rows("tts").map(|row| (row, ModelKind::Voice));
     for (row, kind) in speech.chain(voices) {
         let Some(id) = row["canonical_name"].as_str() else {
             continue;
         };
-        let at = match list.iter().position(|model| model.id == id) {
-            Some(at) => at,
-            None => {
-                list.push(Model::cloud(Provider::Deepgram, id, kind.clone()));
-                list.len() - 1
-            }
-        };
+        let at = list.iter().position(|model| model.id == id).unwrap_or_else(|| {
+            list.push(Model::cloud(Provider::Deepgram, id, kind));
+            list.len() - 1
+        });
         let model = &mut list[at];
         if kind == ModelKind::Speech {
             let streaming = model.can("streaming") || row["streaming"] == true;
@@ -258,8 +255,7 @@ mod tests {
             "tts": [{"name": "thalia", "canonical_name": "aura-2-thalia-en", "languages": ["en"]}],
         });
         let list = models(&answer);
-        let tasks: Vec<_> = list.iter().map(|m| (m.id.as_str(), m.tasks())).collect();
-        assert_eq!(tasks, [
+        assert_eq!(crate::models::tasks_by_id(&list), [
             ("nova-3", vec![Task::Transcription, Task::Live]),
             ("whisper-large", vec![Task::Transcription]),
             ("aura-2-thalia-en", vec![Task::Speech]),

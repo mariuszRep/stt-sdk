@@ -18,7 +18,7 @@ use stt_sdk::{
 
 mod common;
 
-use common::{last, read_form, record, serve, Calls};
+use common::{last, model_row, read_form, record, serve, Calls};
 
 const TOKEN: &str = "secret";
 
@@ -52,15 +52,6 @@ async fn guard(headers: HeaderMap, request: axum::extract::Request, next: axum::
     } else {
         refused(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong token")
     }
-}
-
-fn model_row(id: &str, kind: &str, default: bool) -> Value {
-    json!({
-        "id": id, "object": "model", "owned_by": "local", "name": id.to_uppercase(),
-        "default": default, "type": kind, "roles": [kind],
-        "capabilities": {"streaming": {"status": "supported"}, "translation": {"status": "unsupported"}},
-        "languages": ["en", "pl"], "language_detect": true, "tasks": ["x"]
-    })
 }
 
 async fn models() -> Json<Value> {
@@ -360,7 +351,7 @@ async fn stand_in() -> (Client, Shared) {
 async fn models_of_every_kind_with_what_they_can_do() {
     let (client, _) = stand_in().await;
     let models = client.models().await.unwrap();
-    let kinds: Vec<_> = models.iter().map(|m| m.kind.clone().unwrap()).collect();
+    let kinds: Vec<_> = models.iter().map(|m| m.kind.unwrap()).collect();
     assert_eq!(kinds, [ModelKind::Speech, ModelKind::Language, ModelKind::Embedding]);
     assert!(models[0].default);
     assert!(models[0].can("streaming"));

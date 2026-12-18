@@ -9,12 +9,12 @@ use serde_json::{json, Map, Value};
 
 pub use catalog::Catalog;
 
-use crate::client::{segment, Client};
+use crate::client::{segment, Client, Wire};
 use crate::cloud::{anthropic, deepgram, openai};
 use crate::{KeepAlive, Provider, Result, Task};
 
 /// What a model is for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelKind {
     /// Speech to text.
@@ -111,6 +111,12 @@ impl Model {
     }
 }
 
+/// Each model's id with its tasks, for the tests.
+#[cfg(test)]
+pub(crate) fn tasks_by_id(models: &[Model]) -> Vec<(&str, Vec<Task>)> {
+    models.iter().map(|model| (model.id.as_str(), model.tasks())).collect()
+}
+
 /// The capability matrix of a cloud speech model: whether it translates and transcribes live.
 pub(crate) fn speech_capabilities(translation: bool, streaming: bool) -> Value {
     let status = |yes: bool| json!({ "status": if yes { "supported" } else { "unsupported" } });
@@ -165,17 +171,23 @@ pub struct LoadedModels {
 impl Client {
     /// Every callable model, of every kind: STT Server's, or the cloud provider's live list
     /// with what each model is for (the list to pick from when a provider is added; see
-    /// [`Catalog`]).
+    /// [`Catalog`]). A provider's model the SDK has no call for is left out.
     pub async fn models(&self) -> Result<Vec<Model>> {
-        let Some(provider) = self.provider() else {
+        let wire = self.wire();
+        if wire == Wire::SttServer {
             return Ok(self.get::<List<Model>>(MODELS).await?.data);
-        };
+        }
         let request = self.call(Method::GET, MODELS)?;
-        Ok(match provider {
-            Provider::OpenAi | Provider::Groq => openai::models(provider, &self.json(request).await?),
-            Provider::Anthropic => anthropic::models(&self.json(request.query(&[("limit", "1000")])).await?),
-            Provider::Deepgram => deepgram::models(&self.json(request).await?),
-        })
+        let mut models = match (wire, self.provider()) {
+            (Wire::Anthropic, _) => {
+                let request = request.query(&anthropic::MODELS_QUERY);
+                anthropic::models(&self.json::<List<Value>>(request).await?.data)
+            }
+            (Wire::OpenAi, Some(provider)) => openai::models(provider, &self.json::<List<Value>>(request).await?.data),
+            _ => deepgram::models(&self.json(request).await?),
+        };
+        models.retain(|model| !model.tasks().is_empty());
+        Ok(models)
     }
 
     /// One model by id.

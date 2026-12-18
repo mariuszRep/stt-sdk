@@ -65,11 +65,12 @@ impl Catalog {
 
     /// STT Server's models, then the picks of every provider that has a key.
     pub async fn list(&self) -> Result<Vec<Model>> {
+        let picks = self.read()?;
         let mut list = match &self.server {
             Some(server) => server.models().await?,
             None => Vec::new(),
         };
-        for (provider, models) in self.read()? {
+        for (provider, models) in picks {
             if self.keys.get(provider)?.is_some() {
                 list.extend(models);
             }
@@ -90,23 +91,25 @@ impl Catalog {
         }
     }
 
-    /// Writes `picks` to a file beside the picks file, then moves it over the old one, so the file
-    /// is always whole.
     fn write(&self, picks: &Picks) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(picks)?;
+        self.write_whole(&bytes).map_err(|e| self.failed(e))
+    }
+
+    /// Writes `bytes` to a file beside the picks file, then moves it over the old one, so the
+    /// file is always whole.
+    fn write_whole(&self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
         let mut temp = self.path.clone().into_os_string();
         temp.push(".tmp");
-        let temp = PathBuf::from(temp);
-        let written = (|| {
-            if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-                fs::create_dir_all(dir)?;
-            }
+        {
             let mut file = fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&temp, &self.path)
-        })();
-        written.map_err(|e| self.failed(e))
+        }
+        fs::rename(&temp, &self.path)
     }
 }
 

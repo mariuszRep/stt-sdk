@@ -8,8 +8,8 @@ One client, `Client`, is the single entry point to STT Server and the cloud prov
 - **Models:** the model list of every kind (speech, language, embeddings, voices) and what each model can do
   (`model.tasks()`). `client.models()` on a cloud client reads the provider's live list, to pick from when the
   provider is added. Neither OpenAI nor Groq says what a model is for, so the SDK reads it from the id
-  (Whisper and `transcribe` models transcribe, `tts` models read aloud, image, moderation and realtime models are
-  left out, the rest chat); Anthropic's models all chat; Deepgram says it.
+  (Whisper and `transcribe` models transcribe, `tts` models read aloud, the rest chat); a model the SDK has no call for
+  (embeddings, images, moderation, realtime) is left out. Anthropic's models all chat; Deepgram says it.
 - **Your models, one master list:** `Catalog::new(keys, picks_path, Some(stt_server))`. `catalog.pick(provider, models)`
   keeps a provider's picks in a JSON file (written whole, then moved into place). `catalog.list()` gives STT Server's
   models plus the picks of every provider that has a key. A pick shows at once; removing a provider's key removes
