@@ -12,6 +12,24 @@ use crate::{Client, Error, Keys, Model, Provider, Result};
 /// The picks of every provider, by provider.
 type Picks = BTreeMap<Provider, Vec<Model>>;
 
+/// The master list: every model to choose from, and whether STT Server's part is in it.
+#[derive(Debug, Clone)]
+pub struct MasterList {
+    pub models: Vec<Model>,
+    pub server: ServerState,
+}
+
+/// Whether the master list holds STT Server's models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerState {
+    /// Its models are in the list.
+    Reached,
+    /// It did not answer; the list holds the cloud picks only. The text says why.
+    Unreachable(String),
+    /// The catalog has no STT Server.
+    None,
+}
+
 /// The master list: the models picked of every provider that has a key, and STT Server's.
 /// One catalog per picks file: two writing the same file at once may lose a pick.
 ///
@@ -64,19 +82,23 @@ impl Catalog {
         self.write(&picks)
     }
 
-    /// STT Server's models, then the picks of every provider that has a key.
-    pub async fn list(&self) -> Result<Vec<Model>> {
+    /// STT Server's models, then the picks of every provider that has a key. When STT Server cannot
+    /// be reached the cloud picks are still listed and `server` says why the local part is missing.
+    pub async fn list(&self) -> Result<MasterList> {
         let picks = self.read()?;
-        let mut list = match &self.server {
-            Some(server) => server.models().await?,
-            None => Vec::new(),
+        let (mut models, server) = match &self.server {
+            Some(server) => match server.models().await {
+                Ok(models) => (models, ServerState::Reached),
+                Err(err) => (Vec::new(), ServerState::Unreachable(err.to_string())),
+            },
+            None => (Vec::new(), ServerState::None),
         };
-        for (provider, models) in picks {
+        for (provider, picked) in picks {
             if self.keys.get(provider)?.is_some() {
-                list.extend(models);
+                models.extend(picked);
             }
         }
-        Ok(list)
+        Ok(MasterList { models, server })
     }
 
     fn failed(&self, err: impl std::fmt::Display) -> Error {
@@ -127,17 +149,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreachable_server_still_lists_the_cloud_picks() {
+        let path = temp_path("unreachable");
+        let keys = Keys::in_memory();
+        keys.put(Provider::Groq, ApiKey::new("gsk-12345678").unwrap()).unwrap();
+        // Nothing listens on port 1.
+        let server = Client::new("http://127.0.0.1:1", None).unwrap();
+        let catalog = Catalog::new(keys, &path, Some(server));
+        catalog.pick(Provider::Groq, vec![Model::cloud(Provider::Groq, "llama", ModelKind::Language)]).unwrap();
+        let list = catalog.list().await.unwrap();
+        assert_eq!(list.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["llama"]);
+        assert!(matches!(list.server, ServerState::Unreachable(_)), "{:?}", list.server);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
     async fn picks_are_kept_whole_in_the_file() {
         let path = temp_path("file");
         let keys = Keys::in_memory();
         keys.put(Provider::Groq, ApiKey::new("gsk-12345678").unwrap()).unwrap();
         let catalog = Catalog::new(keys.clone(), &path, None);
-        assert!(catalog.list().await.unwrap().is_empty(), "no file yet");
+        assert!(catalog.list().await.unwrap().models.is_empty(), "no file yet");
 
         let llama = Model::cloud(Provider::Groq, "llama", ModelKind::Language);
         catalog.pick(Provider::Groq, vec![llama.clone(), llama]).unwrap();
         let again = Catalog::new(keys, &path, None);
-        let list = again.list().await.unwrap();
+        let list = again.list().await.unwrap().models;
         assert_eq!(list.len(), 1, "an id picked twice is kept once");
         assert_eq!(list[0].provider(), Some(Provider::Groq));
         let files = fs::read_dir(path.parent().unwrap()).unwrap().count();

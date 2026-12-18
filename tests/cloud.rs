@@ -744,7 +744,7 @@ async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_ser
     let claude = anthropic.models().await.unwrap();
     catalog.pick(Provider::Anthropic, claude[..1].to_vec()).unwrap();
 
-    let list = catalog.list().await.unwrap();
+    let list = catalog.list().await.unwrap().models;
     assert_eq!(ids(&list), ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "claude-sonnet-5-5"]);
     let tasks: Vec<_> = list.iter().map(|m| (m.provider(), m.tasks())).collect();
     assert_eq!(tasks, [
@@ -757,19 +757,19 @@ async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_ser
 
     // A new pick is listed at once.
     catalog.pick(Provider::OpenAi, pick(&["gpt-5", "whisper-1", "gpt-4o-mini-tts"])).unwrap();
-    assert!(ids(&catalog.list().await.unwrap()).contains(&"gpt-4o-mini-tts"));
+    assert!(ids(&catalog.list().await.unwrap().models).contains(&"gpt-4o-mini-tts"));
 
     // A provider's key removed: its models leave the list; they come back with the key.
     keys.remove(Provider::Anthropic).unwrap();
     assert_eq!(
-        ids(&catalog.list().await.unwrap()),
+        ids(&catalog.list().await.unwrap().models),
         ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "gpt-4o-mini-tts"]
     );
     keys.put(Provider::Anthropic, ApiKey::new(KEY).unwrap()).unwrap();
-    assert!(ids(&catalog.list().await.unwrap()).contains(&"claude-sonnet-5-5"));
+    assert!(ids(&catalog.list().await.unwrap().models).contains(&"claude-sonnet-5-5"));
 
     // The picks live in the file: a catalog made later lists the same.
     let later = Catalog::new(keys, dir.join("picks.json"), None);
-    assert_eq!(ids(&later.list().await.unwrap()), ["gpt-5", "whisper-1", "gpt-4o-mini-tts", "claude-sonnet-5-5"]);
+    assert_eq!(ids(&later.list().await.unwrap().models), ["gpt-5", "whisper-1", "gpt-4o-mini-tts", "claude-sonnet-5-5"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

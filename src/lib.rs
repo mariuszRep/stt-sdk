@@ -60,7 +60,7 @@
 //! let offered = openai.models().await?;
 //! let chat: Vec<_> = offered.into_iter().filter(|m| m.tasks().contains(&Task::Chat)).collect();
 //! catalog.pick(Provider::OpenAi, chat)?;
-//! for model in catalog.list().await? {
+//! for model in catalog.list().await?.models {
 //!     println!("{} {:?} {:?}", model.id, model.provider(), model.tasks());
 //! }
 //! # Ok(()) }
@@ -98,7 +98,7 @@ pub use manage::{
     DefaultModel, LocalConfig, ManagedModel, ModelsFolder, Operation, OperationStarted,
     OperationState, RemovedModel, SetDefault,
 };
-pub use models::{Catalog, LoadStarted, LoadedModel, LoadedModels, Model, ModelKind};
+pub use models::{Catalog, LoadStarted, MasterList, ServerState, LoadedModel, LoadedModels, Model, ModelKind};
 pub use speech::{Speech, SpeechRequest};
 pub use status::{Health, Readiness};
 

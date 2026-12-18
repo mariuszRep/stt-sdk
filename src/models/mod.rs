@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-pub use catalog::Catalog;
+pub use catalog::{Catalog, MasterList, ServerState};
 
 use crate::client::{segment, Client, Wire};
 use crate::cloud::{anthropic, deepgram, openai};
