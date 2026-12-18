@@ -2,8 +2,8 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::Method;
 use serde::Serialize;
 
-use crate::client::Client;
-use crate::cloud::deepgram;
+use crate::client::{Client, Wire};
+use crate::cloud::{deepgram, openai};
 use crate::{Error, KeepAlive, Provider, Result, Task};
 
 /// `POST /v1/audio/speech`: text to read aloud, in the OpenAI shape plus `keep_alive`.
@@ -67,15 +67,12 @@ impl Client {
     /// Read-aloud: the audio of `request.input`. An answer in words (a gateway's text or JSON)
     /// or empty audio is an error, never audio.
     pub async fn speech(&self, request: &SpeechRequest) -> Result<Speech> {
+        const SPEECH: &str = "/v1/audio/speech";
         let builder = match self.offering(Task::Speech)? {
-            Some(Provider::Deepgram) => deepgram::speak(self.call(Method::POST, deepgram::SPEAK)?, request),
-            provider => {
-                let mut request = request.clone();
-                if provider.is_some() {
-                    request.keep_alive = None;
-                }
-                self.call(Method::POST, "/v1/audio/speech")?.json(&request)
-            }
+            Wire::SttServer => self.call(Method::POST, SPEECH)?.json(request),
+            Wire::OpenAi => self.call(Method::POST, SPEECH)?.json(&openai::body(request)?),
+            Wire::Deepgram => deepgram::speak(self.call(Method::POST, deepgram::SPEAK)?, request),
+            Wire::Anthropic => return Err(Error::unsupported(Provider::Anthropic, Task::Speech)),
         };
         let response = self.send(builder).await?;
         let content_type = response
@@ -92,7 +89,7 @@ impl Client {
             return Err(Error::Protocol("the audio is empty".into()));
         }
         Ok(Speech {
-            audio: audio.to_vec(),
+            audio: Vec::from(audio),
             content_type,
         })
     }

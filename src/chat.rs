@@ -6,7 +6,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::client::Client;
+use crate::client::{Client, Wire};
 use crate::cloud::{anthropic, openai};
 use crate::{Error, KeepAlive, Provider, Result, Task};
 
@@ -293,11 +293,33 @@ pub(crate) enum Piece {
 }
 
 impl Format {
-    fn piece(&mut self, data: Result<Value>) -> Piece {
-        match (self, data) {
-            (_, Err(err)) => Piece::Chunk(Err(err)),
-            (Format::OpenAi, Ok(value)) => Piece::Chunk(serde_json::from_value(value).map_err(Into::into)),
-            (Format::Anthropic(stream), Ok(value)) => stream.piece(value),
+    /// One server-sent event: its `data:` lines as a chunk, `[DONE]`, or nothing (a comment).
+    /// An `error` the service sends mid-stream is the error.
+    fn parse(&mut self, event: &[u8]) -> Piece {
+        let text = String::from_utf8_lossy(event);
+        let data: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect();
+        if data.is_empty() {
+            return Piece::Skip;
+        }
+        let data = data.join("\n");
+        if data.trim() == "[DONE]" {
+            return Piece::Done;
+        }
+        let value: Value = match serde_json::from_str(&data) {
+            Ok(v) => v,
+            Err(e) => return Piece::Chunk(Err(e.into())),
+        };
+        if let Some(error) = value.get("error") {
+            let body = serde_json::json!({ "error": error }).to_string();
+            return Piece::Chunk(Err(Error::from_body(500, &body)));
+        }
+        match self {
+            Format::OpenAi => Piece::Chunk(serde_json::from_value(value).map_err(Into::into)),
+            Format::Anthropic(stream) => stream.piece(value),
         }
     }
 }
@@ -310,12 +332,7 @@ impl ChatStream {
                 return None;
             }
             if let Some(event) = take_event(&mut self.buffer) {
-                let piece = match parse_event(&event) {
-                    Event::Skip => Piece::Skip,
-                    Event::Done => Piece::Done,
-                    Event::Data(data) => self.format.piece(data),
-                };
-                match piece {
+                match self.format.parse(&event) {
                     Piece::Skip => continue,
                     Piece::Done => {
                         self.done = true;
@@ -334,12 +351,9 @@ impl ChatStream {
                     self.done = true;
                     // A last event without its blank line.
                     let rest = std::mem::take(&mut self.buffer);
-                    return match parse_event(&rest) {
-                        Event::Data(data) => match self.format.piece(data) {
-                            Piece::Chunk(chunk) => Some(chunk),
-                            Piece::Skip | Piece::Done => None,
-                        },
-                        _ => None,
+                    return match self.format.parse(&rest) {
+                        Piece::Chunk(chunk) => Some(chunk),
+                        Piece::Skip | Piece::Done => None,
                     };
                 }
             }
@@ -362,13 +376,6 @@ impl std::fmt::Debug for ChatStream {
     }
 }
 
-enum Event {
-    Skip,
-    Done,
-    /// An event's JSON; an `error` the service sent mid-stream is the error.
-    Data(Result<Value>),
-}
-
 /// Takes one server-sent event (up to a blank line) off the front of `buffer`.
 fn take_event(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
     let mut i = 0;
@@ -386,31 +393,6 @@ fn take_event(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
         i += 1;
     }
     None
-}
-
-fn parse_event(event: &[u8]) -> Event {
-    let text = String::from_utf8_lossy(event);
-    let data: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim_start)
-        .collect();
-    if data.is_empty() {
-        return Event::Skip;
-    }
-    let data = data.join("\n");
-    if data.trim() == "[DONE]" {
-        return Event::Done;
-    }
-    let value: Value = match serde_json::from_str(&data) {
-        Ok(v) => v,
-        Err(e) => return Event::Data(Err(e.into())),
-    };
-    if let Some(error) = value.get("error") {
-        let body = serde_json::json!({ "error": error }).to_string();
-        return Event::Data(Err(Error::from_body(500, &body)));
-    }
-    Event::Data(Ok(value))
 }
 
 impl Client {
@@ -445,17 +427,18 @@ impl Client {
     /// Where a chat call goes, what it sends and how its answer reads, for this service.
     fn chat_call(&self, request: &ChatRequest, stream: bool) -> Result<(&'static str, Value, Format)> {
         Ok(match self.offering(Task::Chat)? {
-            None => {
-                let mut request = request.clone();
-                request.stream = stream;
-                (CHAT, serde_json::to_value(request)?, Format::OpenAi)
+            Wire::SttServer => {
+                let mut body = serde_json::to_value(request)?;
+                openai::set_stream(&mut body, stream);
+                (CHAT, body, Format::OpenAi)
             }
-            Some(Provider::Anthropic) => (
+            Wire::OpenAi => (CHAT, openai::chat_body(request, stream)?, Format::OpenAi),
+            Wire::Anthropic => (
                 anthropic::MESSAGES,
                 anthropic::body(request, stream)?,
                 Format::Anthropic(anthropic::Stream::default()),
             ),
-            Some(_) => (CHAT, openai::chat_body(request, stream)?, Format::OpenAi),
+            Wire::Deepgram => return Err(Error::unsupported(Provider::Deepgram, Task::Chat)),
         })
     }
 }
@@ -468,23 +451,20 @@ mod tests {
     fn splits_server_sent_events() {
         let mut buffer = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
         let first = take_event(&mut buffer).unwrap();
-        match parse_event(&first) {
-            Event::Data(data) => match Format::OpenAi.piece(data) {
-                Piece::Chunk(Ok(chunk)) => assert_eq!(chunk.text(), "Hi"),
-                _ => panic!("expected a chunk"),
-            },
-            _ => panic!("expected data"),
+        match Format::OpenAi.parse(&first) {
+            Piece::Chunk(Ok(chunk)) => assert_eq!(chunk.text(), "Hi"),
+            _ => panic!("expected a chunk"),
         }
         let second = take_event(&mut buffer).unwrap();
-        assert!(matches!(parse_event(&second), Event::Done));
+        assert!(matches!(Format::OpenAi.parse(&second), Piece::Done));
         assert!(take_event(&mut buffer).is_none());
-        assert!(matches!(parse_event(b": comment"), Event::Skip));
+        assert!(matches!(Format::OpenAi.parse(b": comment"), Piece::Skip));
     }
 
     #[test]
     fn a_streamed_error_becomes_an_error() {
-        match parse_event(br#"data: {"error":{"code":"engine_busy","message":"busy"}}"#) {
-            Event::Data(Err(err)) => assert!(err.is_busy()),
+        match Format::OpenAi.parse(br#"data: {"error":{"code":"engine_busy","message":"busy"}}"#) {
+            Piece::Chunk(Err(err)) => assert!(err.is_busy()),
             _ => panic!("expected an error"),
         }
     }

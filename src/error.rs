@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{ApiKey, Provider};
+use crate::{ApiKey, Provider, Task};
 
 /// Every failure of the SDK, in one type.
 ///
@@ -89,6 +89,30 @@ impl Error {
         matches!(self.status(), Some(401 | 403))
     }
 
+    pub(crate) fn unsupported(provider: Provider, task: Task) -> Error {
+        Error::Unsupported {
+            provider,
+            task: task.to_string(),
+        }
+    }
+
+    /// A socket that would not open; a refusal's body has `key` taken out of it.
+    pub(crate) fn from_socket(err: tokio_tungstenite::tungstenite::Error, key: Option<&ApiKey>) -> Error {
+        use tokio_tungstenite::tungstenite::Error as WsError;
+        match err {
+            WsError::Http(response) => {
+                let status = response.status().as_u16();
+                let body = response
+                    .body()
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                Error::from_failure(status, &body, key)
+            }
+            other => Error::Connection(other.to_string()),
+        }
+    }
+
     /// The error for a failed response body, with `key` taken out of it first: a provider may
     /// repeat the key it was sent in its complaint.
     pub(crate) fn from_failure(status: u16, body: &str, key: Option<&ApiKey>) -> Error {
@@ -157,19 +181,7 @@ impl From<serde_json::Error> for Error {
 
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
-        use tokio_tungstenite::tungstenite::Error as WsError;
-        match err {
-            WsError::Http(response) => {
-                let status = response.status().as_u16();
-                let body = response
-                    .body()
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default();
-                Error::from_body(status, &body)
-            }
-            other => Error::Connection(other.to_string()),
-        }
+        Error::from_socket(err, None)
     }
 }
 

@@ -16,6 +16,10 @@ use stt_sdk::{
     ModelsFolder, OperationState, TranscriptionRequest,
 };
 
+mod common;
+
+use common::{last, read_form, record, serve, Calls};
+
 const TOKEN: &str = "secret";
 
 #[derive(Default)]
@@ -27,19 +31,10 @@ struct Seen {
 
 type Shared = Arc<Mutex<Seen>>;
 
-fn record(seen: &Shared, what: &str, body: Value) {
-    seen.lock().unwrap().calls.push((what.to_owned(), body));
-}
-
-fn last(seen: &Shared, what: &str) -> Value {
-    seen.lock()
-        .unwrap()
-        .calls
-        .iter()
-        .rev()
-        .find(|(w, _)| w == what)
-        .map(|(_, b)| b.clone())
-        .unwrap_or_else(|| panic!("{what} was not called"))
+impl Calls for Seen {
+    fn calls(&mut self) -> &mut Vec<(String, Value)> {
+        &mut self.calls
+    }
 }
 
 fn refused(status: StatusCode, code: &str, message: &str) -> Response {
@@ -153,31 +148,6 @@ async fn chat(State(seen): State<Shared>, Json(body): Json<Value>) -> Response {
         "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
     })).into_response()
-}
-
-async fn read_form(mut form: Multipart) -> Value {
-    let mut fields = serde_json::Map::new();
-    while let Some(field) = form.next_field().await.unwrap() {
-        let name = field.name().unwrap().to_owned();
-        if name == "file" {
-            let file_name = field.file_name().unwrap().to_owned();
-            let bytes = field.bytes().await.unwrap();
-            fields.insert("file_name".into(), json!(file_name));
-            fields.insert("file_len".into(), json!(bytes.len()));
-        } else {
-            let text = field.text().await.unwrap();
-            match fields.get_mut(&name) {
-                Some(Value::Array(list)) => list.push(json!(text)),
-                _ if name.ends_with("[]") => {
-                    fields.insert(name, json!([text]));
-                }
-                _ => {
-                    fields.insert(name, json!(text));
-                }
-            }
-        }
-    }
-    Value::Object(fields)
 }
 
 async fn transcriptions(State(seen): State<Shared>, form: Multipart) -> Response {
@@ -382,9 +352,7 @@ async fn stand_in() -> (Client, Shared) {
         .route("/models/manage/operations/{id}/cancel", post(cancel))
         .layer(axum::middleware::from_fn(guard))
         .with_state(seen.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let address = serve(app).await;
     (Client::new(&address, Some(TOKEN.into())).unwrap(), seen)
 }
 

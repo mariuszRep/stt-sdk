@@ -99,10 +99,24 @@ pub(crate) struct Live {
     utterance: u64,
     committed: String,
     revision: u64,
-    pub(crate) unsent: bool,
+    unsent: bool,
 }
 
 impl Live {
+    /// Audio went out.
+    pub(crate) fn sent(&mut self) {
+        self.unsent = true;
+    }
+
+    /// A commit went out.
+    pub(crate) fn committed(&mut self) {
+        self.unsent = false;
+    }
+
+    pub(crate) fn has_unsent(&self) -> bool {
+        self.unsent
+    }
+
     /// One message of the socket as an event. Text Deepgram makes final joins `committed`; the
     /// answer to a commit (`from_finalize`) ends the utterance as [`LiveEvent::Final`].
     pub(crate) fn event(&mut self, value: Value) -> LiveEvent {

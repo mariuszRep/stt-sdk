@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -55,15 +55,29 @@ fn base_url(address: &str) -> Result<Url> {
     Ok(base)
 }
 
+/// The pooled HTTP client every constructor starts from.
+fn http(redirect: Policy) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_WITHIN)
+        .redirect(redirect)
+        .build()
+        .map_err(|e| Error::Connection(e.to_string()))
+}
+
+/// The wire shape a call speaks: STT Server's own, or a provider's. Groq speaks OpenAI's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wire {
+    SttServer,
+    OpenAi,
+    Anthropic,
+    Deepgram,
+}
+
 impl Client {
     /// A client for the server at `address` (`http://127.0.0.1:8765`), with the token the
     /// server gave (`None` for a server that needs none).
     pub fn new(address: &str, token: Option<String>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_WITHIN)
-            .build()
-            .map_err(|e| Error::Connection(e.to_string()))?;
-        Self::with_http(address, token, http)
+        Self::with_http(address, token, http(Policy::default())?)
     }
 
     /// A client that uses a `reqwest::Client` of the caller's (proxy, TLS or pool settings).
@@ -86,15 +100,10 @@ impl Client {
     /// A client for `provider` at another address (a proxy, or a stand-in in tests). It never
     /// follows a redirect: a key goes only to the address it was given for.
     pub fn cloud_at(provider: Provider, address: &str, keys: Keys) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_WITHIN)
-            .redirect(Policy::none())
-            .build()
-            .map_err(|e| Error::Connection(e.to_string()))?;
         Ok(Client {
             base: base_url(address)?,
             service: Service::Cloud { provider, keys },
-            http,
+            http: http(Policy::none())?,
         })
     }
 
@@ -115,20 +124,24 @@ impl Client {
         }
     }
 
-    /// The provider for a `task` call: `None` for STT Server (which answers for itself), the
-    /// provider when it offers the task, [`Error::Unsupported`] when it does not.
-    pub(crate) fn offering(&self, task: Task) -> Result<Option<Provider>> {
-        match self.provider() {
-            Some(provider) if !provider.offers(task) => Err(Error::Unsupported {
-                provider,
-                task: task.to_string(),
-            }),
-            provider => Ok(provider),
+    /// The wire a `task` call speaks: STT Server's (which answers for itself), or the
+    /// provider's when it offers the task; [`Error::Unsupported`] when it does not.
+    pub(crate) fn offering(&self, task: Task) -> Result<Wire> {
+        let Some(provider) = self.provider() else {
+            return Ok(Wire::SttServer);
+        };
+        if !provider.offers(task) {
+            return Err(Error::unsupported(provider, task));
         }
+        Ok(match provider {
+            Provider::OpenAi | Provider::Groq => Wire::OpenAi,
+            Provider::Anthropic => Wire::Anthropic,
+            Provider::Deepgram => Wire::Deepgram,
+        })
     }
 
     /// The provider's key, when it has one.
-    fn key(&self) -> Result<Option<ApiKey>> {
+    pub(crate) fn key(&self) -> Result<Option<ApiKey>> {
         match self.cloud_keys() {
             Some((provider, keys)) => keys.get(provider),
             None => Ok(None),
@@ -140,15 +153,15 @@ impl Client {
         let mut headers = HeaderMap::new();
         match &self.service {
             Service::SttServer { token: Some(token) } => {
-                let value = format!("Bearer {token}")
+                let mut value: HeaderValue = format!("Bearer {token}")
                     .parse()
                     .map_err(|_| Error::InvalidAddress("the token is not header text".into()))?;
+                value.set_sensitive(true);
                 headers.insert(reqwest::header::AUTHORIZATION, value);
             }
             Service::SttServer { token: None } => {}
-            Service::Cloud { provider, keys } => {
-                let key = keys.get(*provider)?.ok_or(Error::NoKey(*provider))?;
-                headers = provider.auth(&key);
+            Service::Cloud { provider, .. } => {
+                headers = provider.auth(&self.key()?.ok_or(Error::NoKey(*provider))?);
             }
         }
         Ok(headers)
@@ -182,20 +195,22 @@ impl Client {
     }
 
     /// Sends the request; a non-success status becomes [`Error::Api`], with the provider's key
-    /// taken out of the provider's words.
+    /// taken out of the provider's words (the key is read only then).
     pub(crate) async fn send(&self, builder: RequestBuilder) -> Result<Response> {
-        self.send_with_key(builder, self.key()?.as_ref()).await
-    }
-
-    /// [`Client::send`] for a request that carries `key`.
-    pub(crate) async fn send_with_key(&self, builder: RequestBuilder, key: Option<&ApiKey>) -> Result<Response> {
         let response = builder.send().await?;
-        let status = response.status();
-        if status.is_success() {
+        if response.status().is_success() {
             return Ok(response);
         }
-        let body = response.text().await.unwrap_or_default();
-        Err(Error::from_failure(status.as_u16(), &body, key))
+        Err(failure(response, self.key().ok().flatten().as_ref()).await)
+    }
+
+    /// [`Client::send`] for a request that carries `key`, kept or not.
+    pub(crate) async fn send_with_key(builder: RequestBuilder, key: &ApiKey) -> Result<Response> {
+        let response = builder.send().await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(failure(response, Some(key)).await)
     }
 
     /// Sends the request and reads the JSON answer.
@@ -232,6 +247,13 @@ impl Client {
     pub(crate) async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.json(self.request(Method::DELETE, path)?).await
     }
+}
+
+/// The error of a failed response, with `key` taken out of its body.
+async fn failure(response: Response, key: Option<&ApiKey>) -> Error {
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    Error::from_failure(status, &body, key)
 }
 
 /// A path segment with `/`, `?`, `#` and other reserved characters escaped.

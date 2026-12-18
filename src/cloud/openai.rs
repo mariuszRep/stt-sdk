@@ -1,27 +1,46 @@
 //! OpenAI's own API, which Groq speaks too: the contract is its shape, so only what STT Server
 //! adds is taken off a request, and the realtime session is set up in OpenAI's form.
 
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::{json, Value};
 
-use crate::{ChatRequest, LiveConfig, Result};
+use crate::live::set_fields;
+use crate::{ChatRequest, LiveConfig, LiveEvent, Result};
 
-/// The chat body for OpenAI or Groq: no `keep_alive` (warming is STT Server's), `max_tokens`
-/// sent as `max_completion_tokens` (the newer models take only that one), and a stream asks for
-/// the usage at its end.
-pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
+/// A request body for OpenAI or Groq: the contract's own shape, without `keep_alive` (warming
+/// is STT Server's).
+pub(crate) fn body(request: &impl Serialize) -> Result<Value> {
     let mut body = serde_json::to_value(request)?;
     if let Some(fields) = body.as_object_mut() {
         fields.remove("keep_alive");
+    }
+    Ok(body)
+}
+
+/// Sets or drops a chat body's `stream` flag.
+pub(crate) fn set_stream(body: &mut Value, stream: bool) {
+    if let Some(fields) = body.as_object_mut() {
+        if stream {
+            fields.insert("stream".into(), json!(true));
+        } else {
+            fields.remove("stream");
+        }
+    }
+}
+
+/// The chat body for OpenAI or Groq: `max_tokens` sent as `max_completion_tokens` (the newer
+/// models take only that one), and a stream asks for the usage at its end.
+pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
+    let mut body = body(request)?;
+    set_stream(&mut body, stream);
+    if let Some(fields) = body.as_object_mut() {
         if let Some(max) = fields.remove("max_tokens") {
             fields.entry("max_completion_tokens").or_insert(max);
         }
         if stream {
-            fields.insert("stream".into(), json!(true));
             fields
                 .entry("stream_options")
                 .or_insert(json!({ "include_usage": true }));
-        } else {
-            fields.remove("stream");
         }
     }
     Ok(body)
@@ -30,16 +49,11 @@ pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
 /// OpenAI's realtime transcription setup: 16-bit PCM at the configured rate (OpenAI takes
 /// 24000), no turn detection (the caller commits), the model, language and prompt when set.
 pub(crate) fn realtime_update(config: &LiveConfig) -> Value {
-    let mut transcription = Map::new();
-    for (key, value) in [
-        ("model", &config.model),
-        ("language", &config.language),
-        ("prompt", &config.prompt),
-    ] {
-        if let Some(value) = value {
-            transcription.insert(key.to_owned(), json!(value));
-        }
-    }
+    let transcription = set_fields(&[
+        ("model", config.model.as_deref()),
+        ("language", config.language.as_deref()),
+        ("prompt", config.prompt.as_deref()),
+    ]);
     json!({
         "type": "session.update",
         "session": {
@@ -53,6 +67,38 @@ pub(crate) fn realtime_update(config: &LiveConfig) -> Value {
             }
         }
     })
+}
+
+/// The text of one realtime item so far, joined from OpenAI's deltas.
+#[derive(Default)]
+pub(crate) struct Deltas {
+    item_id: String,
+    text: String,
+    revision: u64,
+}
+
+impl Deltas {
+    /// A delta event as the item's text so far; `None` for any other event.
+    pub(crate) fn event(&mut self, value: &Value) -> Option<LiveEvent> {
+        if value["type"] != "conversation.item.input_audio_transcription.delta" {
+            return None;
+        }
+        let item_id = value["item_id"].as_str().unwrap_or_default();
+        if self.item_id != item_id {
+            *self = Deltas {
+                item_id: item_id.to_owned(),
+                ..Deltas::default()
+            };
+        }
+        self.text.push_str(value["delta"].as_str().unwrap_or_default());
+        self.revision += 1;
+        Some(LiveEvent::Partial {
+            item_id: self.item_id.clone(),
+            committed: self.text.clone(),
+            tentative: String::new(),
+            revision: self.revision,
+        })
+    }
 }
 
 #[cfg(test)]

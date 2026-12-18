@@ -176,7 +176,7 @@ impl Client {
         let check = self
             .builder(Method::GET, provider.key_check_path())?
             .headers(provider.auth(&key));
-        self.send_with_key(check, Some(&key)).await?;
+        Client::send_with_key(check, &key).await?;
         keys.put(provider, key)
     }
 }

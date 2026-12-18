@@ -3,9 +3,9 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::client::Client;
+use crate::client::{Client, Wire};
 use crate::cloud::deepgram;
-use crate::{KeepAlive, Provider, Result, Task};
+use crate::{Error, KeepAlive, Provider, Result, Task};
 
 /// `POST /v1/audio/transcriptions` or `/v1/audio/translations`: one audio file.
 #[derive(Debug, Clone)]
@@ -77,9 +77,9 @@ impl TranscriptionRequest {
         self
     }
 
-    /// The form; `server`: with the fields only STT Server takes (boost, priority, keep_alive,
-    /// the target language).
-    fn form(&self, translation: bool, server: bool) -> Form {
+    /// The form; to STT Server with the fields only it takes (boost, priority, keep_alive, the
+    /// target language).
+    fn form(&self, translation: bool, wire: Wire) -> Form {
         let mut form = Form::new().part(
             "file",
             Part::bytes(self.audio.clone()).file_name(self.file_name.clone()),
@@ -96,7 +96,7 @@ impl TranscriptionRequest {
         for granularity in &self.timestamp_granularities {
             form = form.text("timestamp_granularities[]", granularity.clone());
         }
-        if !server {
+        if wire != Wire::SttServer {
             return form;
         }
         if translation {
@@ -139,12 +139,13 @@ impl Client {
     /// Speech to text.
     pub async fn transcribe(&self, request: &TranscriptionRequest) -> Result<Transcription> {
         match self.offering(Task::Transcription)? {
-            Some(Provider::Deepgram) => {
+            Wire::Deepgram => {
                 let builder = self.call(Method::POST, deepgram::LISTEN)?;
                 deepgram::transcription(self.json(deepgram::listen(builder, request)).await?)
             }
-            provider => {
-                self.audio("/v1/audio/transcriptions", request, false, provider.is_none())
+            Wire::Anthropic => Err(Error::unsupported(Provider::Anthropic, Task::Transcription)),
+            wire => {
+                self.audio("/v1/audio/transcriptions", request, false, wire)
                     .await
             }
         }
@@ -152,23 +153,23 @@ impl Client {
 
     /// Speech to text in another language.
     pub async fn translate(&self, request: &TranscriptionRequest) -> Result<Transcription> {
-        let provider = self.offering(Task::Translation)?;
-        self.audio("/v1/audio/translations", request, true, provider.is_none())
+        let wire = self.offering(Task::Translation)?;
+        self.audio("/v1/audio/translations", request, true, wire)
             .await
     }
 
-    /// An OpenAI-shaped audio call; `server`: to STT Server.
+    /// An OpenAI-shaped audio call (STT Server, OpenAI, Groq).
     async fn audio(
         &self,
         path: &str,
         request: &TranscriptionRequest,
         translation: bool,
-        server: bool,
+        wire: Wire,
     ) -> Result<Transcription> {
         let response = self
             .send(
                 self.call(Method::POST, path)?
-                    .multipart(request.form(translation, server)),
+                    .multipart(request.form(translation, wire)),
             )
             .await?;
         let body = response.text().await?;

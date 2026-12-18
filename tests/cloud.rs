@@ -2,7 +2,6 @@
 //! Deepgram do, check the key each was sent and record what they got. No network, no real keys:
 //! the keys live in memory.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -19,6 +18,10 @@ use stt_sdk::{
     SpeechRequest, TranscriptionRequest,
 };
 
+mod common;
+
+use common::{last, read_form, record, serve, Calls};
+
 const KEY: &str = "good-key-1234";
 
 #[derive(Default)]
@@ -30,19 +33,10 @@ struct Seen {
 
 type Shared = Arc<Mutex<Seen>>;
 
-fn record(seen: &Shared, what: &str, body: Value) {
-    seen.lock().unwrap().calls.push((what.to_owned(), body));
-}
-
-fn last(seen: &Shared, what: &str) -> Value {
-    seen.lock()
-        .unwrap()
-        .calls
-        .iter()
-        .rev()
-        .find(|(w, _)| w == what)
-        .map(|(_, b)| b.clone())
-        .unwrap_or_else(|| panic!("{what} was not called"))
+impl Calls for Seen {
+    fn calls(&mut self) -> &mut Vec<(String, Value)> {
+        &mut self.calls
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,28 +133,12 @@ async fn openai_chat(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Respons
         "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})).into_response()
 }
 
-async fn read_form(mut form: Multipart) -> Value {
-    let mut fields = serde_json::Map::new();
-    while let Some(field) = form.next_field().await.unwrap() {
-        let name = field.name().unwrap().to_owned();
-        if name == "file" {
-            fields.insert("file_name".into(), json!(field.file_name().unwrap()));
-            fields.insert("file_len".into(), json!(field.bytes().await.unwrap().len()));
-        } else {
-            fields.insert(name, json!(field.text().await.unwrap()));
-        }
-    }
-    Value::Object(fields)
-}
-
-async fn openai_transcribe(State(ctx): State<Ctx>, form: Multipart) -> Json<Value> {
-    record(&ctx.seen, &format!("{} transcribe", ctx.name), read_form(form).await);
-    Json(json!({"text": "hello world"}))
-}
-
-async fn openai_translate(State(ctx): State<Ctx>, form: Multipart) -> Json<Value> {
-    record(&ctx.seen, &format!("{} translate", ctx.name), read_form(form).await);
-    Json(json!({"text": "hello"}))
+/// A transcription or translation handler: records the form as `<provider> <what>`.
+fn openai_audio(what: &'static str, text: &'static str) -> axum::routing::MethodRouter<Ctx> {
+    post(move |State(ctx): State<Ctx>, form: Multipart| async move {
+        record(&ctx.seen, &format!("{} {what}", ctx.name), read_form(form).await);
+        Json(json!({ "text": text }))
+    })
 }
 
 async fn openai_speech(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response {
@@ -207,8 +185,8 @@ fn openai_like(name: &'static str, seen: &Shared) -> Router {
     let router = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(openai_chat))
-        .route("/v1/audio/transcriptions", post(openai_transcribe))
-        .route("/v1/audio/translations", post(openai_translate))
+        .route("/v1/audio/transcriptions", openai_audio("transcribe", "hello world"))
+        .route("/v1/audio/translations", openai_audio("translate", "hello"))
         .route("/v1/audio/speech", post(openai_speech))
         .route("/v1/realtime", get(openai_realtime))
         .with_state(Ctx { seen: seen.clone(), name });
@@ -363,10 +341,7 @@ async fn stand_in() -> StandIn {
         .nest("/groq", openai_like("groq", &seen))
         .nest("/anthropic", anthropic(&seen))
         .nest("/deepgram", deepgram(&seen));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    StandIn { address, seen }
+    StandIn { address: serve(app).await, seen }
 }
 
 fn audio() -> TranscriptionRequest {
@@ -651,6 +626,6 @@ async fn stt_server_calls_are_not_sent_to_a_cloud_provider() {
     let stt_server = Client::new(&server.address, None).unwrap();
     assert!(matches!(stt_server.add_key(KEY).await.unwrap_err(), Error::InvalidKey(_)));
     assert_eq!(stt_server.provider(), None);
-    let calls: HashMap<_, _> = server.seen.lock().unwrap().keys.iter().cloned().collect();
+    let calls = &server.seen.lock().unwrap().keys;
     assert!(calls.is_empty(), "nothing reached the stand-in: {calls:?}");
 }
