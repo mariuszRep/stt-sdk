@@ -30,12 +30,17 @@ One client, `Client`, is the single entry point to STT Server, the cloud provide
 - **Custom endpoints:** `Client::compatible(base_url, key)` reaches any OpenAI-compatible endpoint at its base URL
   (the part before `/chat/completions`), with an optional key held by the client. It answers for itself what it offers.
 - **Connection ahead of a call:** `client.connect()` opens the pooled connection with one keyless `HEAD`.
+- **A header of your own:** `client.with_header(name, value)` is a clone of the client that sends the header with every
+  request (an app's name for a provider that credits it); the key always goes in its own header.
+- **What a cloud model takes:** a speech model's capabilities say whether it is sent a prompt and the language; an
+  OpenRouter chat model's say whether it takes tools, reasoning and pictures, as its row lists them.
 - **Keys:** `Keys` keeps each provider's key in the Windows credential store (`Keys::credential_store("<name>")`;
   a test instance uses its own name). `client.add_key(key)` checks the key with the provider before keeping it.
   `Keys::put` and `Keys::get` are the one way in and out, for an app that syncs keys with an account.
   A key prints redacted and is taken out of any provider error.
 - **Status:** `health` and `readiness`.
-- **Model management:** install, verify, refresh, remove, the default model, the models folder, settings and system info.
+- **Model management:** install, verify, refresh, remove, the default model, the models folder, settings and system info,
+  and `shutdown` for the app that started the server.
 - **Errors:** every failure is one `Error`. `Error::Api` carries the server's `code`, and `is_busy()` tells you to wait and retry.
 
 An STT Server client needs only an address and a token. The SDK connects to services and never starts or runs one.

@@ -40,7 +40,7 @@ pub(crate) fn models(answer: &Value) -> Vec<Model> {
         let model = &mut list[at];
         if kind == ModelKind::Speech {
             let streaming = model.can("streaming") || row["streaming"] == true;
-            model.capabilities = speech_capabilities(false, streaming);
+            model.capabilities = speech_capabilities(false, streaming, false);
             if row["batch"] == true {
                 take_a_file.insert(id.to_owned());
             }
@@ -268,6 +268,7 @@ mod tests {
             ("aura-2-thalia-en", vec![Task::Speech]),
         ]);
         assert_eq!(list[0].languages, ["en", "pl"]);
+        assert!(list[0].can("language_hint") && !list[0].can("prompt"), "Deepgram is sent the language, never a prompt");
         assert!(list.iter().all(|m| m.provider() == Some(Provider::Deepgram)));
     }
 

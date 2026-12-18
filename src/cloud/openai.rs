@@ -95,7 +95,7 @@ pub(crate) fn models(provider: Option<Provider>, rows: &[Value]) -> Vec<Model> {
             if kind == ModelKind::Speech {
                 let translates = lower.contains("whisper") && !lower.contains("turbo") && !lower.contains("distil");
                 let live = transcribes_live && !lower.contains("diarize");
-                model.capabilities = speech_capabilities(translates, live);
+                model.capabilities = speech_capabilities(translates, live, true);
             }
             model.context_length = row["context_window"].as_u64();
             Some(model)
@@ -223,6 +223,7 @@ mod tests {
             ("canopylabs/orpheus-v1-english", vec![Task::Speech]),
         ]);
         assert_eq!(groq[0].context_length, Some(131072));
+        assert!(groq[1].can("prompt") && groq[1].can("language_hint"));
         assert_eq!(groq[0].owned_by.as_deref(), Some("groq"));
 
         let gemini = models(Some(Provider::Gemini), &rows(&[

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -22,6 +22,8 @@ pub struct Client {
     base: Url,
     service: Service,
     http: reqwest::Client,
+    /// Headers of the caller's own, sent with every call ([`Client::with_header`]).
+    headers: HeaderMap,
 }
 
 #[derive(Clone)]
@@ -106,6 +108,7 @@ impl Client {
                 token: token.filter(|t| !t.is_empty()),
             },
             http,
+            headers: HeaderMap::new(),
         })
     }
 
@@ -122,6 +125,7 @@ impl Client {
             base: base_url(address)?,
             service: Service::Cloud { provider, keys },
             http: http(Policy::none())?,
+            headers: HeaderMap::new(),
         })
     }
 
@@ -140,6 +144,7 @@ impl Client {
             base: base_url(address)?,
             service: Service::Compatible { key },
             http: http(Policy::none())?,
+            headers: HeaderMap::new(),
         })
     }
 
@@ -148,6 +153,19 @@ impl Client {
     /// the connection while it is idle (90 s). The status the service answered.
     pub async fn connect(&self) -> Result<u16> {
         Ok(self.http.head(self.base.clone()).send().await?.status().as_u16())
+    }
+
+    /// This client with a header of the caller's (an app's name for a provider that credits it)
+    /// sent with every request but a live session's socket, as a clone that shares the connection
+    /// pool: a header for one call is a clone made for it. The token or key always goes in its own
+    /// header, whatever is set here.
+    pub fn with_header(&self, name: &str, value: &str) -> Result<Self> {
+        let invalid = |what: &str| Error::InvalidRequest(format!("the header {name} is not a valid {what}"));
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid("name"))?;
+        let value = HeaderValue::from_str(value).map_err(|_| invalid("value"))?;
+        let mut client = self.clone();
+        client.headers.insert(name, value);
+        Ok(client)
     }
 
     /// The service's address.
@@ -223,9 +241,9 @@ impl Client {
             .map_err(|e| Error::InvalidAddress(e.to_string()))
     }
 
-    /// A request to `path`, without the token or key.
+    /// A request to `path` with the caller's headers, without the token or key.
     pub(crate) fn builder(&self, method: Method, path: &str) -> Result<RequestBuilder> {
-        Ok(self.http.request(method, self.url(path)?))
+        Ok(self.http.request(method, self.url(path)?).headers(self.headers.clone()))
     }
 
     /// A request to `path` on whichever service this client reaches, with its token or key.
@@ -354,6 +372,23 @@ mod tests {
         );
         let openrouter = Client::cloud(Provider::OpenRouter, Keys::in_memory()).unwrap();
         assert_eq!(openrouter.url("/v1/chat/completions").unwrap().as_str(), "https://openrouter.ai/api/v1/chat/completions");
+    }
+
+    #[test]
+    fn a_header_of_the_callers_goes_with_every_call_and_never_in_place_of_the_key() {
+        let keys = Keys::in_memory();
+        keys.put(Provider::OpenRouter, ApiKey::new("or-key-12345678").unwrap()).unwrap();
+        let client = Client::cloud(Provider::OpenRouter, keys).unwrap();
+        let titled = client.with_header("X-Title", "Stanzo").unwrap();
+        let request = titled.call(Method::POST, "/v1/chat/completions").unwrap().build().unwrap();
+        assert_eq!(request.headers()["x-title"], "Stanzo");
+        let keyed = client.with_header("Authorization", "Bearer other").unwrap();
+        let request = keyed.call(Method::POST, "/v1/chat/completions").unwrap().build().unwrap();
+        assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer or-key-12345678");
+        let plain = client.call(Method::POST, "/v1/chat/completions").unwrap().build().unwrap();
+        assert!(plain.headers().get("x-title").is_none(), "the clone's header stays on the clone");
+        assert!(client.with_header("bad name", "x").is_err());
+        assert!(client.with_header("X-Title", "line\nbreak").is_err());
     }
 
     #[test]

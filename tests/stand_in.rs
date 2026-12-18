@@ -265,6 +265,11 @@ async fn system() -> Json<Value> {
                 "speaker_embedding": {"model": "wespeaker-resnet34", "dim": 3}}))
 }
 
+async fn shutdown(State(seen): State<Shared>) -> Json<Value> {
+    record(&seen, "shutdown", json!({}));
+    Json(json!({"status": "stopping"}))
+}
+
 async fn vad(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
     record(&seen, "vad", read_form(form).await);
     Json(json!({"duration": 4.0, "speech_seconds": 3.0, "speech_ratio": 0.75,
@@ -361,6 +366,7 @@ async fn stand_in() -> (Client, Shared) {
         .route("/v1/audio/diarize", post(diarize))
         .route("/v1/local/system", get(system))
         .route("/v1/local/config", get(get_config).patch(patch_config))
+        .route("/v1/local/shutdown", post(shutdown))
         .route("/models/manage", get(managed))
         .route("/models/manage/refresh", post(refresh))
         .route("/models/manage/unload", post(unload_speech))
@@ -617,6 +623,8 @@ async fn model_management() {
     client.update_config(&json!({"keep_alive": "30m"})).await.unwrap();
     assert_eq!(last(&seen, "patch_config"), json!({"keep_alive": "30m"}));
     assert_eq!(client.system().await.unwrap()["server"]["version"], "9.9.9");
+    client.shutdown().await.unwrap();
+    assert_eq!(last(&seen, "shutdown"), json!({}));
 }
 
 #[tokio::test]

@@ -44,3 +44,7 @@ Stanzo still calls some providers itself (marked "SDK gap" in its code). The SDK
    4. `ChatStream::finished()`. Untested.
    5. `Client::connect()`: one keyless `HEAD` of the address. Untested.
 - Not checked against the real services: Gemini's and OpenRouter's live answers (model lists, key refusals, `output_modalities=speech`, `GET /v1/key`), and whether Gemini takes `stream_options`.
+- 2026-12-18: second follow-up from Stanzo (goal `models-through-sdk`), **untested** (owner order: no test, check, clippy or build was run; the tests are written, not run):
+   1. `Client::shutdown()`: `POST /v1/local/shutdown` (admin), for the app that started the server. Stand-in route and assertion in `tests/stand_in.rs`.
+   2. `Client::with_header(name, value)`: a clone of the client that sends a header of the caller's with every request (OpenRouter's `X-Title`); the key's own header always wins. Unit test in `client.rs`.
+   3. A cloud speech model's capabilities say `prompt` (not Deepgram) and `language_hint`; an OpenRouter chat model's say `tools`, `thinking` and `vision` when its row lists `supported_parameters` or `architecture.input_modalities`. Unit tests in `deepgram.rs`, `openai.rs`, `openrouter.rs`.

@@ -125,10 +125,16 @@ pub(crate) fn tasks_by_id(models: &[Model]) -> Vec<(&str, Vec<Task>)> {
     models.iter().map(|model| (model.id.as_str(), model.tasks())).collect()
 }
 
-/// The capability matrix of a cloud speech model: whether it translates and transcribes live.
-pub(crate) fn speech_capabilities(translation: bool, streaming: bool) -> Value {
+/// The capability matrix of a cloud speech model: whether it translates, transcribes live and is
+/// sent a prompt (Deepgram takes none). Every one is sent the language when it is given one.
+pub(crate) fn speech_capabilities(translation: bool, streaming: bool, prompt: bool) -> Value {
     let status = |yes: bool| json!({ "status": if yes { "supported" } else { "unsupported" } });
-    json!({ "translation": status(translation), "streaming": status(streaming) })
+    json!({
+        "translation": status(translation),
+        "streaming": status(streaming),
+        "prompt": status(prompt),
+        "language_hint": status(true),
+    })
 }
 
 /// Every service lists its models here.
