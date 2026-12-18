@@ -2,17 +2,25 @@
 
 ## Rust crate `stt-sdk` (new)
 
-One client, `Client`, is the single entry point to STT Server. It covers:
+One client, `Client`, is the single entry point to STT Server and the cloud providers
+(OpenAI, Anthropic, Groq, Deepgram). It covers:
 
 - **Models:** the model list of every kind (speech, language, embeddings) and what each model can do.
 - **Loading:** `warm(model, keep_alive)`, `unload`, `loaded`, and a `keep_alive` option on every model call. The SDK passes `keep_alive` to the server unchanged.
 - **Chat:** whole or streamed answers, with tools and JSON schema.
-- **Audio:** transcription, translation, and live transcription (`/v1/realtime`).
+- **Audio:** transcription, translation, live transcription (`/v1/realtime`), and read-aloud (`speech`).
+- **Cloud providers:** `Client::cloud(provider, keys)` reaches OpenAI (chat, transcription, translation, live, read-aloud),
+  Anthropic (chat), Groq (chat, transcription, translation, read-aloud) and Deepgram (transcription, live, read-aloud)
+  in the same calls and types. A task a provider does not offer fails with `Error::Unsupported`.
+- **Keys:** `Keys` keeps each provider's key in the Windows credential store (`Keys::credential_store("<name>")`;
+  a test instance uses its own name). `client.add_key(key)` checks the key with the provider before keeping it.
+  `Keys::put` and `Keys::get` are the one way in and out, for an app that syncs keys with an account.
+  A key prints redacted and is taken out of any provider error.
 - **Status:** `health` and `readiness`.
 - **Model management:** install, verify, refresh, remove, the default model, the models folder, settings and system info.
 - **Errors:** every failure is one `Error`. `Error::Api` carries the server's `code`, and `is_busy()` tells you to wait and retry.
 
-The client needs only an address and a token. It connects to STT Server and never starts or runs one.
+An STT Server client needs only an address and a token. The SDK connects to services and never starts or runs one.
 
 ```toml
 [dependencies]
@@ -27,14 +35,20 @@ let models = client.models().await?;
 client.warm("qwen3-4b", Some(KeepAlive::text("30m"))).await?;
 let answer = client.chat(&ChatRequest::new("qwen3-4b", vec![Message::user("Hello")])).await?;
 println!("{}", answer.text());
+
+let keys = Keys::credential_store("StanzoSDK");
+let openai = Client::cloud(Provider::OpenAi, keys.clone())?;
+openai.add_key(&typed_key).await?; // checked with OpenAI, then kept
+let text = openai.transcribe(&TranscriptionRequest::new(wav, "clip.wav").model("gpt-4o-transcribe")).await?;
 ```
 
 To check it:
 
-- `cargo test` runs every call against a stand-in server.
+- `cargo test` runs every call against stand-in servers: STT Server, OpenAI, Groq, Anthropic and Deepgram.
+  No network, no real keys.
 - `cargo run --example real_server` runs once against a real server. Set `STT_SERVER_URL` and `STT_SERVER_TOKEN` first.
 
-Cloud providers, keys and model picking are not in the crate yet. The TypeScript package below is unchanged until it is retired.
+Model picking is not in the crate yet. The TypeScript package below is unchanged until it is retired.
 
 ---
 
