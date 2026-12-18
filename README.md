@@ -409,13 +409,13 @@ servers older than 0.3.0 that report `stt-server-next` are rejected with `not_st
 
 ## Reconcile note
 
-Historical contract sources (`whisper-vibes/packages/shared`,
-`whisper-vibes/apps/web/src/lib/api.ts`, `stt-server/sdk`) are legacy duplicates.
+Historical contract sources (`stanzo/packages/shared`,
+`stanzo/apps/web/src/lib/api.ts`, `stt-server/sdk`) are legacy duplicates.
 Their owning repositories must migrate to consume this published package and
 remove the duplicated contract source; this repository does not import from
 them by path, workspace link, or copy.
 
-`whisper-vibes/apps/web/src/providers/voice-typer-ws-provider.ts` no longer
+`stanzo/apps/web/src/providers/voice-typer-ws-provider.ts` no longer
 exists — it implemented the local WS streaming engine, which was removed
 (along with this SDK's own `FasterWhisperProvider.createStream()`) once it
 became clear it was never actually the source of committed/pasted text, only

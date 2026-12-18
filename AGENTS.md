@@ -6,14 +6,14 @@ contract (TypeScript, published to npm).
 ## Where this repo sits
 
 `Projects/stt-sdk`, beside `Projects/stanzo` (the workspace: shared docs, skills and rules),
-`stt-server` and `whisper-vibes`.
+`stt-server` and `stanzo`.
 
-`main` is production in stt-sdk, stt-server and whisper-vibes. Each goal is developed on its
+`main` is production in stt-sdk, stt-server and stanzo. Each goal is developed on its
 own `feature/<goal-name>` branch from `main` and merged by pull request.
 
 Ignore these stale local branches, they are not part of the flow:
 `feat/bootstrap-sdk-and-provider-contract`
-Confirm state before any cross-repo work: `../whisper-vibes/scripts/vt/check-worktrees.sh`
+Confirm state before any cross-repo work: `../stanzo/scripts/vt/check-worktrees.sh`
 
 ## Read Order
 
@@ -73,7 +73,7 @@ tag the tested SHA ───────────▶ release.yml verifies/dow
 ```
 
 1. Test the feature branch locally and merge its PR to `main`.
-2. On `main`, run `npm run vt -- sdk uat` from `../whisper-vibes` when you want the cloud
+2. On `main`, run `npm run vt -- sdk uat` from `../stanzo` when you want the cloud
    environment to confirm it too — `ci.yml`
    doesn't run on its own. No version-ahead check blocks a push/merge; it's fine to
    build/test the same version repeatedly.

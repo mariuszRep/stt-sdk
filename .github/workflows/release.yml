@@ -49,7 +49,7 @@ jobs:
       # --provenance is npm's own build-provenance attestation (same OIDC
       # identity as trusted publishing, published to npm's transparency log)
       # — the ecosystem-native equivalent of the actions/attest-build-provenance
-      # step stt-server/whisper-vibes use for their binaries; not the same
+      # step stt-server/stanzo use for their binaries; not the same
       # mechanism, same guarantee: `npm view @open-vibe-ai/stt-sdk provenance`
       # verifies it.
       - run: npm publish ./candidate-package/*.tgz --provenance
