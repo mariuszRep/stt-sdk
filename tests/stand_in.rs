@@ -12,8 +12,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use stt_sdk::{
-    ChatRequest, Client, Error, KeepAlive, LiveConfig, LiveEvent, Message, ModelKind,
-    ModelsFolder, OperationState, TranscriptionRequest,
+    ChatRequest, Client, DiarizationRequest, Error, KeepAlive, KnownSpeaker, LiveConfig, LiveEvent,
+    Message, ModelKind, ModelsFolder, OperationState, SpeakerEmbeddingRequest,
+    SpeechDetectionRequest, SpeechSegment, TranscriptionRequest,
 };
 
 mod common;
@@ -260,7 +261,37 @@ async fn patch_config(State(seen): State<Shared>, Json(patch): Json<Value>) -> R
 }
 
 async fn system() -> Json<Value> {
-    Json(json!({"server": {"version": "9.9.9"}, "memory": {"total_bytes": 1}}))
+    Json(json!({"server": {"version": "9.9.9"}, "memory": {"total_bytes": 1},
+                "speaker_embedding": {"model": "wespeaker-resnet34", "dim": 3}}))
+}
+
+async fn vad(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "vad", read_form(form).await);
+    Json(json!({"duration": 4.0, "speech_seconds": 3.0, "speech_ratio": 0.75,
+                "segments": [{"start": 0.5, "end": 2.0}, {"start": 2.5, "end": 4.0}]}))
+}
+
+/// Base64 of little-endian `f32` bytes, as the server sends a fingerprint.
+fn base64_floats(values: &[f32]) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn embeddings(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "embeddings", read_form(form).await);
+    Json(json!({"model": "wespeaker-resnet34", "dim": 3, "duration": 4.0, "segments": [
+        {"start": 0.5, "end": 2.0, "embedding": base64_floats(&[0.6, 0.8, 0.0])},
+        {"start": 2.0, "end": 2.3, "embedding": null}
+    ]}))
+}
+
+async fn diarize(State(seen): State<Shared>, form: Multipart) -> Json<Value> {
+    record(&seen, "diarize", read_form(form).await);
+    Json(json!({"model": "wespeaker-resnet34", "duration": 4.0, "segments": [
+        {"type": "transcript.text.segment", "id": "seg_0", "start": 0.5, "end": 2.0, "speaker": "Ann"},
+        {"type": "transcript.text.segment", "id": "seg_1", "start": 2.5, "end": 4.0, "speaker": "A"}
+    ]}))
 }
 
 #[derive(serde::Deserialize)]
@@ -325,6 +356,9 @@ async fn stand_in() -> (Client, Shared) {
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/audio/translations", post(translations))
         .route("/v1/realtime", get(realtime))
+        .route("/v1/audio/vad", post(vad))
+        .route("/v1/audio/embeddings", post(embeddings))
+        .route("/v1/audio/diarize", post(diarize))
         .route("/v1/local/system", get(system))
         .route("/v1/local/config", get(get_config).patch(patch_config))
         .route("/models/manage", get(managed))
@@ -583,6 +617,58 @@ async fn model_management() {
     client.update_config(&json!({"keep_alive": "30m"})).await.unwrap();
     assert_eq!(last(&seen, "patch_config"), json!({"keep_alive": "30m"}));
     assert_eq!(client.system().await.unwrap()["server"]["version"], "9.9.9");
+}
+
+#[tokio::test]
+async fn speech_detection_speaker_fingerprints_and_diarization() {
+    let (client, seen) = stand_in().await;
+    assert!(client.speaker_embedding_supported().await.unwrap());
+
+    let mut vad = SpeechDetectionRequest::new(vec![0u8; 640], "chunk.wav");
+    vad.threshold = Some(0.6);
+    vad.min_silence_ms = Some(200);
+    let speech = client.detect_speech(&vad).await.unwrap();
+    assert_eq!(speech.segments, [SpeechSegment { start: 0.5, end: 2.0 }, SpeechSegment { start: 2.5, end: 4.0 }]);
+    assert_eq!((speech.speech_ratio, speech.duration), (0.75, 4.0));
+    let sent = last(&seen, "vad");
+    assert_eq!((sent["file_name"].clone(), sent["file_len"].clone()), (json!("chunk.wav"), json!(640)));
+    assert_eq!((sent["threshold"].clone(), sent["min_silence_ms"].clone()), (json!("0.6"), json!("200")));
+    assert!(sent.get("min_speech_ms").is_none(), "a setting left out takes the server's default");
+
+    let mut embed = SpeakerEmbeddingRequest::new(vec![0u8; 640], "chunk.wav");
+    embed.segments = Some(speech.segments.clone());
+    let prints = client.embed_speakers(&embed).await.unwrap();
+    assert_eq!((prints.model.as_str(), prints.dim), ("wespeaker-resnet34", 3));
+    assert_eq!(prints.segments[0].embedding.as_deref(), Some(&[0.6, 0.8, 0.0][..]));
+    assert_eq!(prints.segments[1].embedding, None);
+    let sent = last(&seen, "embeddings");
+    assert_eq!(sent["encoding_format"], "base64");
+    let segments: Value = serde_json::from_str(sent["segments"].as_str().unwrap()).unwrap();
+    assert_eq!(segments, json!([{"start": 0.5, "end": 2.0}, {"start": 2.5, "end": 4.0}]));
+    client.embed_speakers(&SpeakerEmbeddingRequest::new(vec![1], "a.wav")).await.unwrap();
+    assert!(last(&seen, "embeddings").get("segments").is_none(), "the server finds the speech itself");
+
+    let mut who = DiarizationRequest::new(vec![0u8; 640], "chunk.wav");
+    who.max_speakers = Some(4);
+    who.known_speakers = vec![KnownSpeaker::Embedding { name: "Ann".into(), embedding: vec![0.6, 0.8, 0.0] }];
+    let labels = client.diarize(&who).await.unwrap();
+    assert_eq!(labels.segments.iter().map(|s| s.speaker.as_str()).collect::<Vec<_>>(), ["Ann", "A"]);
+    assert_eq!(labels.segments[0].kind, "transcript.text.segment");
+    let sent = last(&seen, "diarize");
+    assert_eq!(sent["max_speakers"], "4");
+    assert_eq!(sent["known_speaker_names[]"], json!(["Ann"]));
+    assert_eq!(sent["known_speaker_embeddings[]"], json!([base64_floats(&[0.6, 0.8, 0.0])]));
+
+    who.known_speakers = vec![KnownSpeaker::Reference { name: "Bob".into(), audio: vec![1, 2, 3] }];
+    client.diarize(&who).await.unwrap();
+    assert_eq!(last(&seen, "diarize")["known_speaker_references[]"], json!(["data:audio/wav;base64,AQID"]));
+
+    who.known_speakers.push(KnownSpeaker::Embedding { name: "Ann".into(), embedding: vec![1.0] });
+    assert!(matches!(client.diarize(&who).await.unwrap_err(), Error::InvalidRequest(_)), "fingerprints and clips do not mix");
+
+    let cloud = Client::cloud(stt_sdk::Provider::OpenAi, stt_sdk::Keys::in_memory()).unwrap();
+    let refused = cloud.detect_speech(&SpeechDetectionRequest::new(vec![1], "a.wav")).await.unwrap_err();
+    assert!(matches!(refused, Error::Unsupported { .. }), "a speaker call is STT Server's");
 }
 
 #[tokio::test]

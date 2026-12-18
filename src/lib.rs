@@ -78,6 +78,7 @@ mod keys;
 mod live;
 mod manage;
 mod models;
+mod speakers;
 mod speech;
 mod status;
 
@@ -100,6 +101,10 @@ pub use manage::{
     OperationState, RemovedModel, SetDefault,
 };
 pub use models::{Catalog, LoadStarted, MasterList, ServerState, LoadedModel, LoadedModels, Model, ModelKind};
+pub use speakers::{
+    DiarizationRequest, Diarization, DiarizedSegment, KnownSpeaker, SpeakerEmbeddingRequest,
+    SpeakerEmbeddings, SpeakerSegment, SpeechDetection, SpeechDetectionRequest, SpeechSegment,
+};
 pub use speech::{Speech, SpeechRequest};
 pub use status::{Health, Readiness};
 
