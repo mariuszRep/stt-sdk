@@ -47,11 +47,11 @@ pub(crate) fn chat_body(request: &ChatRequest, stream: bool) -> Result<Value> {
     Ok(body)
 }
 
-/// Words in an id that name what is not a chat model: images, video, moderation, speech to
-/// speech, old completion models, classifiers.
-const NOT_CHAT: [&str; 10] = [
+/// Words in an id that name what is not a chat completions model: images, video, moderation,
+/// speech to speech, completion-only and Responses-only models, classifiers.
+const NOT_CHAT: [&str; 14] = [
     "dall-e", "image", "sora", "moderation", "realtime", "audio", "computer-use", "davinci",
-    "babbage", "guard",
+    "babbage", "instruct", "codex", "-pro", "deep-research", "guard",
 ];
 
 /// What an OpenAI or Groq model is for, read from its id in lower case (neither provider says):
@@ -74,7 +74,7 @@ fn kind_of(id: &str) -> ModelKind {
 
 /// The models OpenAI or Groq lists (`GET /v1/models`, its `data`), each with what it is for; one
 /// Groq has turned off is left out. Whisper translates, except its turbo and distilled forms; on
-/// OpenAI every speech model also transcribes live.
+/// OpenAI every speech model but the diarizing ones also transcribes live.
 pub(crate) fn models(provider: Provider, rows: &[Value]) -> Vec<Model> {
     rows.iter()
         .filter(|row| row["active"] != false)
@@ -85,7 +85,8 @@ pub(crate) fn models(provider: Provider, rows: &[Value]) -> Vec<Model> {
             let mut model = Model::cloud(provider, id, kind);
             if kind == ModelKind::Speech {
                 let translates = lower.contains("whisper") && !lower.contains("turbo") && !lower.contains("distil");
-                model.capabilities = speech_capabilities(translates, provider.offers(Task::Live));
+                let live = provider.offers(Task::Live) && !lower.contains("diarize");
+                model.capabilities = speech_capabilities(translates, live);
             }
             model.context_length = row["context_window"].as_u64();
             Some(model)
@@ -175,18 +176,23 @@ mod tests {
     fn each_model_is_read_for_what_it_does() {
         let rows = |ids: &[&str]| -> Vec<Value> { ids.iter().map(|id| json!({"id": id})).collect() };
         let openai = models(Provider::OpenAi, &rows(&[
-            "gpt-5", "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-tts", "text-embedding-3-small",
-            "dall-e-3", "gpt-realtime", "omni-moderation-latest",
+            "gpt-5", "whisper-1", "gpt-4o-transcribe", "gpt-4o-transcribe-diarize", "gpt-4o-mini-tts",
+            "text-embedding-3-small", "dall-e-3", "gpt-realtime", "omni-moderation-latest", "o3-pro",
+            "gpt-5-codex", "gpt-3.5-turbo-instruct",
         ]));
         assert_eq!(crate::models::tasks_by_id(&openai), [
             ("gpt-5", vec![Task::Chat]),
             ("whisper-1", vec![Task::Transcription, Task::Translation, Task::Live]),
             ("gpt-4o-transcribe", vec![Task::Transcription, Task::Live]),
+            ("gpt-4o-transcribe-diarize", vec![Task::Transcription]),
             ("gpt-4o-mini-tts", vec![Task::Speech]),
             ("text-embedding-3-small", vec![]),
             ("dall-e-3", vec![]),
             ("gpt-realtime", vec![]),
             ("omni-moderation-latest", vec![]),
+            ("o3-pro", vec![]),
+            ("gpt-5-codex", vec![]),
+            ("gpt-3.5-turbo-instruct", vec![]),
         ]);
         assert!(openai.iter().all(|m| m.provider() == Some(Provider::OpenAi)));
 

@@ -4,7 +4,8 @@
 //! Deepgram), in the OpenAI shape:
 //!
 //! - the model list, every kind (speech, language, embeddings, voices), with what each can do
-//!   ([`Model::tasks`]): STT Server's, or a cloud provider's live list to pick from;
+//!   ([`Model::tasks`]): STT Server's, or a cloud provider's live list to pick from (without the
+//!   models the SDK has no call for, embeddings included);
 //! - one master list ([`Catalog`]): the models picked of every provider that has a key, kept in
 //!   a file, and STT Server's; the SDK keeps no model list of its own;
 //! - [`Client::warm`] with a [`KeepAlive`], unload, the loaded models, and a `keep_alive`

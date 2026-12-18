@@ -3,6 +3,8 @@
 //! in, `Results` out), read-aloud by `POST /v1/speak` and its models from `GET /v1/models`.
 //! Deepgram takes no prompt; the words to favour go as `keyterm`.
 
+use std::collections::HashSet;
+
 use reqwest::header::CONTENT_TYPE;
 use reqwest::RequestBuilder;
 use serde_json::{json, Map, Value};
@@ -19,12 +21,13 @@ pub(crate) const LISTEN: &str = "/v1/listen";
 pub(crate) const SPEAK: &str = "/v1/speak";
 
 /// The models Deepgram lists (`GET /v1/models`), one per canonical name with every language of
-/// its versions: the speech models that take a file (live too when Deepgram says `streaming`)
-/// and the voices that read aloud.
+/// its versions: the speech models that take a file in some version (live too when one says
+/// `streaming`) and the voices that read aloud.
 pub(crate) fn models(answer: &Value) -> Vec<Model> {
     let mut list: Vec<Model> = Vec::new();
+    let mut take_a_file = HashSet::new();
     let rows = |part: &str| answer[part].as_array().into_iter().flatten();
-    let speech = rows("stt").filter(|row| row["batch"] == true).map(|row| (row, ModelKind::Speech));
+    let speech = rows("stt").map(|row| (row, ModelKind::Speech));
     let voices = rows("tts").map(|row| (row, ModelKind::Voice));
     for (row, kind) in speech.chain(voices) {
         let Some(id) = row["canonical_name"].as_str() else {
@@ -38,6 +41,9 @@ pub(crate) fn models(answer: &Value) -> Vec<Model> {
         if kind == ModelKind::Speech {
             let streaming = model.can("streaming") || row["streaming"] == true;
             model.capabilities = speech_capabilities(false, streaming);
+            if row["batch"] == true {
+                take_a_file.insert(id.to_owned());
+            }
         }
         for language in row["languages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if !model.languages.iter().any(|known| known == language) {
@@ -45,6 +51,7 @@ pub(crate) fn models(answer: &Value) -> Vec<Model> {
             }
         }
     }
+    list.retain(|model| model.kind != Some(ModelKind::Speech) || take_a_file.contains(&model.id));
     list
 }
 
@@ -248,7 +255,7 @@ mod tests {
         let answer = json!({
             "stt": [
                 {"name": "nova-3", "canonical_name": "nova-3", "languages": ["en"], "batch": true, "streaming": false},
-                {"name": "nova-3", "canonical_name": "nova-3", "languages": ["en", "pl"], "batch": true, "streaming": true},
+                {"name": "nova-3", "canonical_name": "nova-3", "languages": ["en", "pl"], "batch": false, "streaming": true},
                 {"name": "general", "canonical_name": "whisper-large", "languages": ["en"], "batch": true, "streaming": false},
                 {"name": "flux", "canonical_name": "flux-general-en", "languages": ["en"], "batch": false, "streaming": true},
             ],
