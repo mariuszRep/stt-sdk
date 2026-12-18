@@ -162,7 +162,9 @@ impl Client {
     pub fn with_header(&self, name: &str, value: &str) -> Result<Self> {
         let invalid = |what: &str| Error::InvalidRequest(format!("the header {name} is not a valid {what}"));
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid("name"))?;
-        let value = HeaderValue::from_str(value).map_err(|_| invalid("value"))?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| invalid("value"))?;
+        // It may carry a secret of the caller's (another service's key header): nothing prints it.
+        value.set_sensitive(true);
         let mut client = self.clone();
         client.headers.insert(name, value);
         Ok(client)

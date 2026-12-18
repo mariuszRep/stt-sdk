@@ -52,16 +52,17 @@ pub(crate) fn chat_body(request: &ChatRequest, stream: bool, provider: Option<Pr
 }
 
 /// Words in an id that name what is not a chat completions model: images, video, moderation,
-/// speech to speech, completion-only and Responses-only models, classifiers.
-const NOT_CHAT: [&str; 15] = [
-    "dall-e", "image", "sora", "veo", "moderation", "realtime", "audio", "computer-use", "davinci",
-    "babbage", "instruct", "codex", "-pro", "deep-research", "guard",
-];
+/// speech to speech, classifiers.
+const NOT_CHAT: [&str; 8] = ["dall-e", "image", "sora", "veo", "moderation", "realtime", "audio", "guard"];
+
+/// Words that name OpenAI's completion-only and Responses-only models. Only OpenAI's list is read
+/// so: elsewhere they name chat models (Groq's `...-instruct`, Gemini's `gemini-...-pro`).
+const OPENAI_NOT_CHAT: [&str; 7] = ["computer-use", "davinci", "babbage", "instruct", "codex", "-pro", "deep-research"];
 
 /// What a model of an OpenAI-shaped list is for, read from its id in lower case (the list does not say):
 /// embeddings, Whisper and the transcribe models speech to text, the TTS models read-aloud,
-/// [`NOT_CHAT`] none the SDK calls, the rest chat.
-fn kind_of(id: &str) -> ModelKind {
+/// [`NOT_CHAT`] (and on OpenAI [`OPENAI_NOT_CHAT`]) none the SDK calls, the rest chat.
+fn kind_of(id: &str, openai: bool) -> ModelKind {
     let has = |words: &[&str]| words.iter().any(|word| id.contains(word));
     if has(&["embed"]) {
         ModelKind::Embedding
@@ -69,7 +70,7 @@ fn kind_of(id: &str) -> ModelKind {
         ModelKind::Speech
     } else if has(&["tts", "orpheus"]) {
         ModelKind::Voice
-    } else if has(&NOT_CHAT) {
+    } else if has(&NOT_CHAT) || (openai && has(&OPENAI_NOT_CHAT)) {
         ModelKind::Other
     } else {
         ModelKind::Language
@@ -90,7 +91,7 @@ pub(crate) fn models(provider: Option<Provider>, rows: &[Value]) -> Vec<Model> {
             let id = row["id"].as_str()?;
             let id = id.strip_prefix("models/").unwrap_or(id);
             let lower = id.to_ascii_lowercase();
-            let kind = kind_of(&lower);
+            let kind = kind_of(&lower, provider == Some(Provider::OpenAi));
             let mut model = Model::served_by(owner, id, kind);
             if kind == ModelKind::Speech {
                 let translates = lower.contains("whisper") && !lower.contains("turbo") && !lower.contains("distil");
@@ -215,12 +216,14 @@ mod tests {
             json!({"id": "llama-3.3-70b-versatile", "owned_by": "Meta", "active": true, "context_window": 131072}),
             json!({"id": "whisper-large-v3"}), json!({"id": "whisper-large-v3-turbo"}),
             json!({"id": "canopylabs/orpheus-v1-english"}), json!({"id": "old-model", "active": false}),
+            json!({"id": "meta-llama/llama-4-scout-17b-16e-instruct"}),
         ]);
         assert_eq!(crate::models::tasks_by_id(&groq), [
             ("llama-3.3-70b-versatile", vec![Task::Chat]),
             ("whisper-large-v3", vec![Task::Transcription, Task::Translation]),
             ("whisper-large-v3-turbo", vec![Task::Transcription]),
             ("canopylabs/orpheus-v1-english", vec![Task::Speech]),
+            ("meta-llama/llama-4-scout-17b-16e-instruct", vec![Task::Chat]),
         ]);
         assert_eq!(groq[0].context_length, Some(131072));
         assert!(groq[1].can("prompt") && groq[1].can("language_hint"));
@@ -229,6 +232,7 @@ mod tests {
         let gemini = models(Some(Provider::Gemini), &rows(&[
             "models/gemini-4-flash", "models/gemini-embedding-001", "models/imagen-4.0-generate-001",
             "models/veo-3.0-generate-001", "models/gemini-4-flash-preview-tts", "models/gemma-3-27b-it",
+            "models/gemini-4-pro",
         ]));
         assert_eq!(crate::models::tasks_by_id(&gemini), [
             ("gemini-4-flash", vec![Task::Chat]),
@@ -237,6 +241,7 @@ mod tests {
             ("veo-3.0-generate-001", vec![]),
             ("gemini-4-flash-preview-tts", vec![Task::Speech]),
             ("gemma-3-27b-it", vec![Task::Chat]),
+            ("gemini-4-pro", vec![Task::Chat]),
         ], "the bare ids; Client::models leaves out the voice Gemini has no call for");
         assert_eq!(gemini[0].provider(), Some(Provider::Gemini));
 

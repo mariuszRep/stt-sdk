@@ -359,9 +359,17 @@ impl Format {
             Ok(v) => v,
             Err(e) => return Piece::Chunk(Err(e.into())),
         };
-        if let Some(error) = value.get("error") {
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            // The stream's own status was a success: the error's numeric `code` (OpenRouter's
+            // 401, 402, 429, 502 ...) is the status; a code in words leaves it 500.
+            let status = error["code"]
+                .as_u64()
+                .or_else(|| error["code"].as_str().and_then(|code| code.parse().ok()))
+                .and_then(|code| u16::try_from(code).ok())
+                .filter(|code| (400..=599).contains(code))
+                .unwrap_or(500);
             let body = serde_json::json!({ "error": error }).to_string();
-            return Piece::Chunk(Err(Error::from_body(500, &body)));
+            return Piece::Chunk(Err(Error::from_body(status, &body)));
         }
         match self {
             Format::OpenAi => Piece::Chunk(serde_json::from_value(value).map_err(Into::into)),
@@ -578,6 +586,16 @@ mod tests {
             Piece::Chunk(Err(err)) => assert!(err.is_busy()),
             _ => panic!("expected an error"),
         }
+        match Format::OpenAi.parse(br#"data: {"id":"c1","error":{"code":502,"message":"Provider disconnected"},"choices":[]}"#) {
+            Piece::Chunk(Err(err)) => assert_eq!((err.status(), err.code()), (Some(502), Some("http_502"))),
+            _ => panic!("expected an error"),
+        }
+        match Format::OpenAi.parse(br#"data: {"error":{"code":"server_error","message":"down"}}"#) {
+            Piece::Chunk(Err(err)) => assert_eq!((err.status(), err.code()), (Some(500), Some("server_error"))),
+            _ => panic!("expected an error"),
+        }
+        let piece = br#"data: {"error":null,"choices":[{"delta":{"content":"Hi"}}]}"#;
+        assert!(matches!(Format::OpenAi.parse(piece), Piece::Chunk(Ok(_))), "a null error is no error");
     }
 
     #[test]
