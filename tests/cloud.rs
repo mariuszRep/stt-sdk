@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use stt_sdk::{
-    ApiKey, ChatRequest, Client, Error, KeepAlive, Keys, LiveConfig, LiveEvent, Message, Provider,
-    SpeechRequest, TranscriptionRequest,
+    ApiKey, Catalog, ChatRequest, Client, Error, KeepAlive, Keys, LiveConfig, LiveEvent, Message,
+    Provider, SpeechRequest, Task, TranscriptionRequest,
 };
 
 mod common;
@@ -89,8 +89,13 @@ fn guarded(router: Router, seen: &Shared, style: Style) -> Router {
 
 // --- OpenAI and Groq -------------------------------------------------------------------------
 
-async fn models() -> Json<Value> {
-    Json(json!({"object": "list", "data": [{"id": "m", "object": "model"}]}))
+async fn openai_models(State(ctx): State<Ctx>) -> Json<Value> {
+    let ids: &[&str] = match ctx.name {
+        "openai" => &["gpt-5", "whisper-1", "gpt-4o-mini-tts", "dall-e-3", "text-embedding-3-small"],
+        _ => &["llama-3.3-70b-versatile", "whisper-large-v3-turbo"],
+    };
+    let data: Vec<Value> = ids.iter().map(|id| json!({"id": id, "object": "model", "owned_by": "system"})).collect();
+    Json(json!({"object": "list", "data": data}))
 }
 
 fn sse(events: &[Value], done: bool) -> Response {
@@ -183,7 +188,7 @@ async fn openai_live(mut socket: WebSocket, seen: Shared) {
 
 fn openai_like(name: &'static str, seen: &Shared) -> Router {
     let router = Router::new()
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/audio/transcriptions", openai_audio("transcribe", "hello world"))
         .route("/v1/audio/translations", openai_audio("translate", "hello"))
@@ -229,9 +234,17 @@ async fn messages(State(seen): State<Shared>, Json(body): Json<Value>) -> Respon
         "usage": {"input_tokens": 7, "output_tokens": 1}})).into_response()
 }
 
+async fn anthropic_models(State(seen): State<Shared>, RawQuery(query): RawQuery) -> Json<Value> {
+    record(&seen, "anthropic models", json!(query));
+    Json(json!({"data": [
+        {"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created_at": "2026-09-01T00:00:00Z"},
+        {"type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5", "created_at": "2026-09-01T00:00:00Z"},
+    ], "has_more": false, "first_id": "claude-sonnet-5-5", "last_id": "claude-haiku-5-5"}))
+}
+
 fn anthropic(seen: &Shared) -> Router {
     let router = Router::new()
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(anthropic_models))
         .route("/v1/messages", post(messages))
         .with_state(seen.clone());
     guarded(router, seen, Style::Anthropic)
@@ -305,13 +318,35 @@ async fn deepgram_live(mut socket: WebSocket, seen: Shared) {
     }
 }
 
+async fn deepgram_models() -> Json<Value> {
+    Json(json!({
+        "stt": [
+            {"name": "nova-3", "canonical_name": "nova-3", "architecture": "nova-3", "languages": ["en"],
+             "version": "2025-01-01.0", "uuid": "u1", "batch": true, "streaming": true, "formatted_output": true},
+            {"name": "nova-3", "canonical_name": "nova-3", "architecture": "nova-3", "languages": ["pl"],
+             "version": "2025-02-01.0", "uuid": "u2", "batch": true, "streaming": true, "formatted_output": true},
+        ],
+        "tts": [{"name": "thalia", "canonical_name": "aura-2-thalia-en", "architecture": "aura-2",
+                 "languages": ["en"], "version": "2025-01-01.0", "uuid": "u3", "metadata": {"accent": "American"}}],
+    }))
+}
+
 fn deepgram(seen: &Shared) -> Router {
     let router = Router::new()
+        .route("/v1/models", get(deepgram_models))
         .route("/v1/projects", get(|| async { Json(json!({"projects": []})) }))
         .route("/v1/listen", post(listen).get(listen_live))
         .route("/v1/speak", post(speak))
         .with_state(seen.clone());
     guarded(router, seen, Style::Deepgram)
+}
+
+// --- STT Server ------------------------------------------------------------------------------
+
+async fn stt_server_models() -> Json<Value> {
+    let row = |id: &str, kind: &str| json!({"id": id, "object": "model", "owned_by": "local", "type": kind,
+        "provider": "stt-server", "capabilities": {"streaming": {"status": "supported"}}});
+    Json(json!({"object": "list", "data": [row("parakeet", "speech"), row("qwen3-4b", "language")]}))
 }
 
 // --- Harness ---------------------------------------------------------------------------------
@@ -324,6 +359,11 @@ struct StandIn {
 impl StandIn {
     fn client(&self, provider: Provider, keys: &Keys) -> Client {
         Client::cloud_at(provider, &format!("{}/{}/", self.address, provider.id()), keys.clone()).unwrap()
+    }
+
+    /// A client for the STT Server stand-in beside the providers.
+    fn stt_server(&self) -> Client {
+        Client::new(&format!("{}/stt/", self.address), None).unwrap()
     }
 
     /// A client whose provider already has the good key.
@@ -340,7 +380,8 @@ async fn stand_in() -> StandIn {
         .nest("/openai", openai_like("openai", &seen))
         .nest("/groq", openai_like("groq", &seen))
         .nest("/anthropic", anthropic(&seen))
-        .nest("/deepgram", deepgram(&seen));
+        .nest("/deepgram", deepgram(&seen))
+        .route("/stt/v1/models", get(stt_server_models));
     StandIn { address: serve(app).await, seen }
 }
 
@@ -632,11 +673,100 @@ async fn stt_server_calls_are_not_sent_to_a_cloud_provider() {
     let (provider, task) = unsupported(openai.warm("gpt", None).await.unwrap_err());
     assert_eq!(provider, Provider::OpenAi);
     assert!(task.contains("/models/manage/gpt/load"), "{task}");
-    unsupported(openai.models().await.unwrap_err());
+    unsupported(openai.model("gpt").await.unwrap_err());
     unsupported(openai.health().await.unwrap_err());
     let stt_server = Client::new(&server.address, None).unwrap();
     assert!(matches!(stt_server.add_key(KEY).await.unwrap_err(), Error::InvalidKey(_)));
     assert_eq!(stt_server.provider(), None);
     let calls = &server.seen.lock().unwrap().keys;
     assert!(calls.is_empty(), "nothing reached the stand-in: {calls:?}");
+}
+
+#[tokio::test]
+async fn each_providers_live_model_list_with_what_each_can_do() {
+    let server = stand_in().await;
+    let listed = |models: Vec<stt_sdk::Model>| -> Vec<(String, Vec<Task>)> {
+        models.into_iter().map(|m| (m.id.clone(), m.tasks())).collect()
+    };
+    let openai = server.keyed(Provider::OpenAi).models().await.unwrap();
+    assert!(openai.iter().all(|m| m.provider() == Some(Provider::OpenAi)));
+    assert_eq!(listed(openai), [
+        ("gpt-5".into(), vec![Task::Chat]),
+        ("whisper-1".into(), vec![Task::Transcription, Task::Translation, Task::Live]),
+        ("gpt-4o-mini-tts".into(), vec![Task::Speech]),
+        ("text-embedding-3-small".into(), vec![]),
+    ]);
+    assert_eq!(listed(server.keyed(Provider::Groq).models().await.unwrap()), [
+        ("llama-3.3-70b-versatile".into(), vec![Task::Chat]),
+        ("whisper-large-v3-turbo".into(), vec![Task::Transcription]),
+    ]);
+    let anthropic = server.keyed(Provider::Anthropic).models().await.unwrap();
+    assert_eq!(anthropic[0].name.as_deref(), Some("Claude Sonnet 5.5"));
+    assert_eq!(listed(anthropic), [
+        ("claude-sonnet-5-5".into(), vec![Task::Chat]),
+        ("claude-haiku-5-5".into(), vec![Task::Chat]),
+    ]);
+    assert_eq!(last(&server.seen, "anthropic models"), json!("limit=1000"));
+    let deepgram = server.keyed(Provider::Deepgram).models().await.unwrap();
+    assert_eq!(deepgram[0].languages, ["en", "pl"]);
+    assert_eq!(listed(deepgram), [
+        ("nova-3".into(), vec![Task::Transcription, Task::Live]),
+        ("aura-2-thalia-en".into(), vec![Task::Speech]),
+    ]);
+    let keyless = server.client(Provider::OpenAi, &Keys::in_memory());
+    assert!(matches!(keyless.models().await.unwrap_err(), Error::NoKey(Provider::OpenAi)));
+    let keys = &server.seen.lock().unwrap().keys;
+    assert!(keys.iter().all(|(_, key)| key == KEY), "every list call carried the key: {keys:?}");
+}
+
+#[tokio::test]
+async fn the_master_list_holds_the_picks_of_each_provider_with_a_key_and_stt_servers_models() {
+    let server = stand_in().await;
+    let dir = std::env::temp_dir().join(format!("stt-sdk-master-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let keys = Keys::in_memory();
+    let catalog = Catalog::new(keys.clone(), dir.join("picks.json"), Some(server.stt_server()));
+    let ids = |list: Vec<stt_sdk::Model>| -> Vec<String> { list.into_iter().map(|m| m.id).collect() };
+
+    // Adding a provider: its key, then its live list to pick from.
+    let openai = server.client(Provider::OpenAi, &keys);
+    openai.add_key(KEY).await.unwrap();
+    let offered = openai.models().await.unwrap();
+    let pick = |names: &[&str]| -> Vec<stt_sdk::Model> {
+        offered.iter().filter(|m| names.contains(&m.id.as_str())).cloned().collect()
+    };
+    catalog.pick(Provider::OpenAi, pick(&["gpt-5", "whisper-1"])).unwrap();
+    let anthropic = server.client(Provider::Anthropic, &keys);
+    anthropic.add_key(KEY).await.unwrap();
+    let claude = anthropic.models().await.unwrap();
+    catalog.pick(Provider::Anthropic, claude[..1].to_vec()).unwrap();
+
+    let list = catalog.list().await.unwrap();
+    assert_eq!(ids(list.clone()), ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "claude-sonnet-5-5"]);
+    let tasks: Vec<_> = list.iter().map(|m| (m.provider(), m.tasks())).collect();
+    assert_eq!(tasks, [
+        (None, vec![Task::Transcription, Task::Live]),
+        (None, vec![Task::Chat]),
+        (Some(Provider::OpenAi), vec![Task::Chat]),
+        (Some(Provider::OpenAi), vec![Task::Transcription, Task::Translation, Task::Live]),
+        (Some(Provider::Anthropic), vec![Task::Chat]),
+    ]);
+
+    // A new pick is listed at once.
+    catalog.pick(Provider::OpenAi, pick(&["gpt-5", "whisper-1", "gpt-4o-mini-tts"])).unwrap();
+    assert!(ids(catalog.list().await.unwrap()).contains(&"gpt-4o-mini-tts".to_owned()));
+
+    // A provider's key removed: its models leave the list; they come back with the key.
+    keys.remove(Provider::Anthropic).unwrap();
+    assert_eq!(
+        ids(catalog.list().await.unwrap()),
+        ["parakeet", "qwen3-4b", "gpt-5", "whisper-1", "gpt-4o-mini-tts"]
+    );
+    keys.put(Provider::Anthropic, ApiKey::new(KEY).unwrap()).unwrap();
+    assert!(ids(catalog.list().await.unwrap()).contains(&"claude-sonnet-5-5".to_owned()));
+
+    // The picks live in the file: a catalog made later lists the same.
+    let later = Catalog::new(keys, dir.join("picks.json"), None);
+    assert_eq!(ids(later.list().await.unwrap()), ["gpt-5", "whisper-1", "gpt-4o-mini-tts", "claude-sonnet-5-5"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
