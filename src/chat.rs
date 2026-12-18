@@ -176,6 +176,7 @@ impl ChatRequest {
     }
 }
 
+/// The tokens a call read and wrote, in OpenAI's shape.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
@@ -184,6 +185,49 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// The prompt's tokens read from and written to the provider's cache, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// The answer's reasoning tokens, when the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl Usage {
+    /// The prompt's tokens read from the provider's cache; `None` when it does not say.
+    pub fn cached_tokens(&self) -> Option<u64> {
+        self.prompt_tokens_details.as_ref()?.cached_tokens
+    }
+
+    /// The tokens the model spent thinking before it answered; `None` when it does not say.
+    pub fn reasoning_tokens(&self) -> Option<u64> {
+        self.completion_tokens_details.as_ref()?.reasoning_tokens
+    }
+}
+
+/// What the prompt's tokens were (OpenAI's `prompt_tokens_details`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    /// Read from the provider's cache (Anthropic's `cache_read_input_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    /// Written to the provider's cache (OpenRouter's name; Anthropic's
+    /// `cache_creation_input_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// Any other count (`audio_tokens`, ...), as it came.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// What the answer's tokens were (OpenAI's `completion_tokens_details`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompletionTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Any other count (`audio_tokens`, ...), as it came.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,11 +315,13 @@ impl ChatChunk {
     }
 }
 
-/// A streamed chat answer: call [`ChatStream::next`] until it gives `None`.
+/// A streamed chat answer: call [`ChatStream::next`] until it gives `None`, then
+/// [`ChatStream::finished`] says whether the answer ended or the connection closed under it.
 pub struct ChatStream {
     bytes: Pin<ByteStream>,
     buffer: Vec<u8>,
     done: bool,
+    finished: bool,
     format: Format,
 }
 
@@ -336,6 +382,7 @@ impl ChatStream {
                     Piece::Skip => continue,
                     Piece::Done => {
                         self.done = true;
+                        self.finished = true;
                         return None;
                     }
                     Piece::Chunk(chunk) => return Some(chunk),
@@ -353,11 +400,22 @@ impl ChatStream {
                     let rest = std::mem::take(&mut self.buffer);
                     return match self.format.parse(&rest) {
                         Piece::Chunk(chunk) => Some(chunk),
-                        Piece::Skip | Piece::Done => None,
+                        Piece::Done => {
+                            self.finished = true;
+                            None
+                        }
+                        Piece::Skip => None,
                     };
                 }
             }
         }
+    }
+
+    /// True once the service sent its end marker (`[DONE]`, Anthropic's `message_stop`). After
+    /// [`ChatStream::next`] gives `None`, false means the connection closed before the answer
+    /// ended: what came so far may be cut off.
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 
     /// Reads the whole stream and joins the text.
@@ -372,7 +430,10 @@ impl ChatStream {
 
 impl std::fmt::Debug for ChatStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChatStream").field("done", &self.done).finish_non_exhaustive()
+        f.debug_struct("ChatStream")
+            .field("done", &self.done)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
     }
 }
 
@@ -420,6 +481,7 @@ impl Client {
             bytes: Box::pin(Box::new(response.bytes_stream()) as ByteStream),
             buffer: Vec::new(),
             done: false,
+            finished: false,
             format,
         })
     }
@@ -459,6 +521,55 @@ mod tests {
         assert!(matches!(Format::OpenAi.parse(&second), Piece::Done));
         assert!(take_event(&mut buffer).is_none());
         assert!(matches!(Format::OpenAi.parse(b": comment"), Piece::Skip));
+    }
+
+    /// A stream whose service sends `body`, then closes the connection.
+    fn stream_of(body: String) -> ChatStream {
+        let bytes = futures_util::stream::iter([Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        ChatStream {
+            bytes: Box::pin(Box::new(bytes) as ByteStream),
+            buffer: Vec::new(),
+            done: false,
+            finished: false,
+            format: Format::OpenAi,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_marker_tells_a_finished_answer_from_a_closed_connection() {
+        let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+        let mut ended = stream_of(format!("{piece}data: [DONE]"));
+        assert_eq!(ended.next().await.unwrap().unwrap().text(), "Hi");
+        assert!(ended.next().await.is_none());
+        assert!(ended.finished(), "a last [DONE] without its blank line still ends the answer");
+
+        let mut cut = stream_of(piece.to_owned());
+        assert_eq!(cut.next().await.unwrap().unwrap().text(), "Hi");
+        assert!(cut.next().await.is_none());
+        assert!(!cut.finished(), "the connection closed before the end marker");
+    }
+
+    #[test]
+    fn usage_keeps_cached_and_reasoning_tokens() {
+        let usage: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+            "prompt_tokens_details": {"cached_tokens": 80, "cache_write_tokens": 20, "audio_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 12}
+        }))
+        .unwrap();
+        assert_eq!((usage.cached_tokens(), usage.reasoning_tokens()), (Some(80), Some(12)));
+        let details = usage.prompt_tokens_details.as_ref().unwrap();
+        assert_eq!(details.cache_write_tokens, Some(20));
+        assert_eq!(details.extra["audio_tokens"], 0);
+        let back = serde_json::to_value(&usage).unwrap();
+        assert_eq!(back["completion_tokens_details"]["reasoning_tokens"], 12);
+
+        let plain: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "prompt_tokens_details": null
+        }))
+        .unwrap();
+        assert_eq!((plain.cached_tokens(), plain.reasoning_tokens()), (None, None));
+        assert!(serde_json::to_value(&plain).unwrap().get("prompt_tokens_details").is_none());
     }
 
     #[test]

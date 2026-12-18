@@ -83,8 +83,9 @@ mod status;
 
 pub use audio::{Transcription, TranscriptionRequest};
 pub use chat::{
-    ChatChunk, ChatChunkChoice, ChatChoice, ChatCompletion, ChatRequest, ChatStream, Delta,
-    Message, ToolCall, ToolCallFunction, Usage,
+    ChatChunk, ChatChunkChoice, ChatChoice, ChatCompletion, ChatRequest, ChatStream,
+    CompletionTokensDetails, Delta, Message, PromptTokensDetails, ToolCall, ToolCallFunction,
+    Usage,
 };
 pub use client::Client;
 pub use cloud::{Provider, Task};

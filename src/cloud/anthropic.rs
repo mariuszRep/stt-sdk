@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::chat::Piece;
 use crate::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatCompletion, ChatRequest, Delta, Error, Message,
-    Model, ModelKind, Provider, Result, ToolCall, ToolCallFunction, Usage,
+    Model, ModelKind, PromptTokensDetails, Provider, Result, ToolCall, ToolCallFunction, Usage,
 };
 
 /// The API version every call names.
@@ -207,18 +207,30 @@ fn finish_reason(reason: &Value) -> Option<String> {
     })
 }
 
-/// The tokens read and written; a prompt's cached part counts as prompt, as in OpenAI's usage.
-fn usage(input: u64, usage: &Value) -> Usage {
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    let prompt_tokens = input
-        + count("input_tokens")
-        + count("cache_read_input_tokens")
-        + count("cache_creation_input_tokens");
-    let completion_tokens = count("output_tokens");
+/// The prompt counts Anthropic may send; the rest of a prompt is `input_tokens`.
+const PROMPT_COUNTS: [&str; 3] = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+
+/// The tokens read and written. A prompt's cached part counts as prompt, as in OpenAI's usage, and
+/// its details name it: read from the cache as `cached_tokens`, written to it as
+/// `cache_write_tokens`. Anthropic counts thinking as output and does not say how much.
+fn usage(counts: &Value) -> Usage {
+    let count = |key: &str| counts[key].as_u64();
+    let cached_tokens = count("cache_read_input_tokens");
+    let cache_write_tokens = count("cache_creation_input_tokens");
+    let prompt_tokens: u64 = PROMPT_COUNTS.iter().filter_map(|key| count(key)).sum();
+    let completion_tokens = count("output_tokens").unwrap_or(0);
     Usage {
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens + completion_tokens,
+        prompt_tokens_details: (cached_tokens.is_some() || cache_write_tokens.is_some()).then(|| {
+            PromptTokensDetails {
+                cached_tokens,
+                cache_write_tokens,
+                extra: Map::new(),
+            }
+        }),
+        completion_tokens_details: None,
     }
 }
 
@@ -267,18 +279,18 @@ pub(crate) fn completion(answer: Value) -> Result<ChatCompletion> {
             },
             finish_reason: finish_reason(&answer["stop_reason"]),
         }],
-        usage: Some(usage(0, &answer["usage"])),
+        usage: Some(usage(&answer["usage"])),
         extra: Map::new(),
     })
 }
 
-/// A streamed answer being read: the message's id, model and prompt tokens from its start, and
+/// A streamed answer being read: the message's id, model and prompt's usage from its start, and
 /// which content blocks are tool calls (OpenAI numbers tool calls, Anthropic numbers blocks).
 #[derive(Default)]
 pub(crate) struct Stream {
     id: String,
     model: String,
-    input_tokens: u64,
+    prompt: Usage,
     tool_blocks: Vec<u64>,
 }
 
@@ -314,7 +326,7 @@ impl Stream {
                 let message = &event["message"];
                 self.id = text(&message["id"]);
                 self.model = text(&message["model"]);
-                self.input_tokens = usage(0, &message["usage"]).prompt_tokens;
+                self.prompt = usage(&message["usage"]);
                 let role = Delta {
                     role: Some("assistant".into()),
                     ..Delta::default()
@@ -352,17 +364,19 @@ impl Stream {
                 }
             }
             Some("message_delta") => {
-                // The delta's counts are the whole message's; prompt counts it may leave out
-                // come from the start.
+                // The delta's counts are the whole message's; prompt counts it leaves out come
+                // from the start.
                 let counts = &event["usage"];
-                let says_prompt = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                    .iter()
-                    .any(|key| counts.get(*key).is_some());
-                let input = if says_prompt { 0 } else { self.input_tokens };
+                let mut whole = usage(counts);
+                if !PROMPT_COUNTS.iter().any(|key| counts.get(*key).is_some()) {
+                    whole.prompt_tokens = self.prompt.prompt_tokens;
+                    whole.prompt_tokens_details = self.prompt.prompt_tokens_details.clone();
+                    whole.total_tokens = whole.prompt_tokens + whole.completion_tokens;
+                }
                 self.chunk(
                     Delta::default(),
                     finish_reason(&event["delta"]["stop_reason"]),
-                    Some(usage(input, counts)),
+                    Some(whole),
                 )
             }
             Some("message_stop") => Piece::Done,
@@ -446,6 +460,19 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_answer_keeps_the_cache_counts_of_its_start() {
+        let mut stream = Stream::default();
+        stream.piece(json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 10, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 50}}}));
+        let delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}});
+        let Piece::Chunk(Ok(chunk)) = stream.piece(delta) else { panic!("expected a chunk") };
+        let usage = chunk.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.total_tokens), (960, 967));
+        assert_eq!(usage.cached_tokens(), Some(900));
+        assert_eq!(usage.prompt_tokens_details.unwrap().cache_write_tokens, Some(50));
+    }
+
+    #[test]
     fn an_image_part_becomes_an_image_block() {
         let parts = json!([
             {"type": "text", "text": "What is it?"},
@@ -471,7 +498,11 @@ mod tests {
         assert_eq!(answer.choices[0].finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(answer.tool_calls()[0].function.arguments, "{\"q\":\"x\"}");
         assert_eq!(answer.choices[0].message.content, Value::Null);
-        assert_eq!(answer.usage.unwrap(), Usage { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 });
+        let usage = answer.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (100, 5, 105));
+        assert_eq!(usage.cached_tokens(), Some(90));
+        assert_eq!(usage.prompt_tokens_details.unwrap().cache_write_tokens, None);
+        assert_eq!(usage.reasoning_tokens(), None);
     }
 
     #[test]
