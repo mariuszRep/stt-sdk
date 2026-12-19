@@ -17,7 +17,7 @@ Confirm state before any cross-repo work: `../stanzo/scripts/vt/check-worktrees.
 
 ## Read Order
 
-1. The vision in `.project/visions/` (via the workspace-graph MCP) and the working rules at the end of this file
+1. The vision in `.project/visions/` (via the projectflows MCP) and the working rules at the end of this file
 2. `AGENTS.md` (this file)
 3. Relevant `.projectflows/goals/<status>/<goal-slug>/GOAL.md`
 4. Relevant source files
